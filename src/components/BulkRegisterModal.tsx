@@ -13,6 +13,8 @@ import {
   ArrowRight,
   RotateCcw,
   BookOpen,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { soundEffects } from '../utils/audio';
 import { findMasterMembersExactName, isTestPlayer } from '../utils/masterMemberStorage';
@@ -22,6 +24,8 @@ import {
   setDeviceStorageItem,
   subscribeDeviceStorageHydration,
 } from '../utils/deviceStorage';
+import { useBackHandler } from '../utils/backHandler';
+import { useAppTheme } from '../utils/themeStorage';
 
 export interface BulkAddPlayerEntry {
   name: string;
@@ -36,6 +40,8 @@ export interface BulkAddBatchResult {
   addedCount: number;
   skippedDuplicates: string[];
   restoredNames: string[];
+  updatedConeCount?: number;
+  updatedConeNames?: string[];
 }
 
 interface ParsedBulkItem {
@@ -69,6 +75,7 @@ interface BulkRegisterModalProps {
   currentPlayers: Player[];
   onExecuteBatchRegister: (entries: BulkAddPlayerEntry[]) => BulkAddBatchResult;
   onCompleteNotice?: (message: string) => void;
+  isLoggedIn?: boolean;
 }
 
 function parseGenderWord(token: string): Gender | null {
@@ -299,28 +306,41 @@ function extractPlayerStartToken(rawToken: string): {
 export function parseBulkRegistrationText(rawText: string): ParsedBulkItem[] {
   if (!rawText || !rawText.trim()) return [];
 
-  // 1. 줄바꿈, 쉼표, 세미콜론 및 인라인 번호("1. 홍길동 2. 김철수") 기준으로 1차 분리
+  // 1. 줄바꿈, 쉼표, 세미콜론 기준으로 1차 분리 후, 괄호 안 수식어("(남 A 3)", "(여/C)", "(12)")를 먼저 풀어준 뒤 인라인 번호("1. 홍길동 2. 김철수") 분리
   const rawSegments = rawText
-    .split(/\r?\n|[,;]+|(?=(?:^|\s)\d+\s*[.)]\s*)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+    .split(/\r?\n|[,;]+/)
+    .flatMap((line) => {
+      const trimmedLine = line.trim();
+      if (!trimmedLine) return [];
+      const withoutLeadingListNum = trimmedLine.replace(
+        /^(?:\d+\s*[.)]|\(\d+\)|\[\d+\]|#\d+\s+|[-*•▪▫◈▶▷✓✔☑️✅]+)\s*/,
+        ''
+      );
+      const unwrapped = withoutLeadingListNum.replace(
+        /[(\[]([^)\]]+)[)\]]/g,
+        (fullMatch, inner: string) => {
+          const parts = inner
+            .trim()
+            .split(/[\s/·,]+/)
+            .filter(Boolean);
+          if (parts.length > 0 && parts.every((p) => parseModifierToken(p) !== null)) {
+            return ` ${inner} `;
+          }
+          return fullMatch;
+        }
+      );
+      return unwrapped
+        .split(/(?=(?:^|\s)\d+\s*[.)]\s*[가-힣a-zA-Z])/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    });
 
   const results: ParsedBulkItem[] = [];
 
   for (const seg of rawSegments) {
-    // 앞쪽 불릿/번호 제거 (예: "1.", "1)", "(1)", "[1]", "#1 ") 및 괄호 안이 성별/급수/꼬깔 수식어인 경우만 공백으로 풀어줌
+    // 앞쪽 불릿/번호 제거 (예: "1.", "1)", "(1)", "[1]", "#1 ") 및 슬래시 주변 공백 정리
     const stripped = seg
       .replace(/^(?:\d+\s*[.)]|\(\d+\)|\[\d+\]|#\d+\s+|[-*•▪▫◈▶▷✓✔☑️✅]+)\s*/, '')
-      .replace(/[(\[]([^)\]]+)[)\]]/g, (fullMatch, inner: string) => {
-        const parts = inner
-          .trim()
-          .split(/[\s/·,]+/)
-          .filter(Boolean);
-        if (parts.length > 0 && parts.every((p) => parseModifierToken(p) !== null)) {
-          return ` ${inner} `;
-        }
-        return fullMatch;
-      })
       .replace(/\s*\/\s*/g, '/')
       .trim();
 
@@ -435,7 +455,9 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
   currentPlayers,
   onExecuteBatchRegister,
   onCompleteNotice,
+  isLoggedIn = true,
 }) => {
+  const { isDarkMode, toggleThemeMode } = useAppTheme();
   const [step, setStep] = useState<'input' | 'duplicate_select' | 'new_members'>('input');
   const [bulkText, setBulkText] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -454,6 +476,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
   const [accumulatedAddedCount, setAccumulatedAddedCount] = useState(0);
   const [accumulatedSkippedNames, setAccumulatedSkippedNames] = useState<string[]>([]);
   const [accumulatedRestoredNames, setAccumulatedRestoredNames] = useState<string[]>([]);
+  const [accumulatedUpdatedConeNames, setAccumulatedUpdatedConeNames] = useState<string[]>([]);
   const [stepBannerMessage, setStepBannerMessage] = useState<string | null>(null);
   const [modalAlert, setModalAlert] = useState<string | null>(null);
   const [showPamphlet, setShowPamphlet] = useState(false);
@@ -491,6 +514,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       setAccumulatedAddedCount(0);
       setAccumulatedSkippedNames([]);
       setAccumulatedRestoredNames([]);
+      setAccumulatedUpdatedConeNames([]);
       setStepBannerMessage(null);
       setModalAlert(null);
       setShowPamphlet(false);
@@ -597,16 +621,43 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     };
   }, [bulkText, masterMembers]);
 
+  useBackHandler(() => {
+    if (!isOpen) return false;
+    if (modalAlert !== null) {
+      setModalAlert(null);
+      return true;
+    }
+    if (showPamphlet) {
+      setShowPamphlet(false);
+      return true;
+    }
+    if (step !== 'input') {
+      setStep('input');
+      return true;
+    }
+    onClose();
+    return true;
+  }, isOpen);
+
   if (!isOpen) return null;
 
   const finalizeAndClose = (
     totalAdded: number,
     skippedList: string[],
-    restoredList: string[]
+    restoredList: string[],
+    updatedConeList: string[] = []
   ) => {
     const parts: string[] = [];
     if (totalAdded > 0) {
-      parts.push(`일괄 등록 완료: 총 ${totalAdded}명의 선수가 참가자 명단 및 전체 회원과 동기화되었습니다.`);
+      parts.push(
+        isLoggedIn
+          ? `일괄 등록 완료: 총 ${totalAdded}명의 선수가 참가자 명단과 전체 회원에 등록되었습니다.`
+          : `일괄 등록 완료: 총 ${totalAdded}명의 선수가 참가자 명단에 등록되었습니다.`
+      );
+    }
+    if (updatedConeList.length > 0) {
+      const uniqueUpdatedCones = Array.from(new Set(updatedConeList));
+      parts.push(`꼬깔 번호 업데이트(${uniqueUpdatedCones.length}명): ${uniqueUpdatedCones.join(', ')}`);
     }
     if (restoredList.length > 0) {
       parts.push(`이전 경기 기록 복원: ${restoredList.join(', ')}`);
@@ -726,20 +777,23 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     let currentAdded = 0;
     let currentSkipped: string[] = [];
     let currentRestored: string[] = [];
+    let currentUpdatedCones: string[] = [];
 
     if (immediateEntries.length > 0) {
       const res = onExecuteBatchRegister(immediateEntries);
       currentAdded += res.addedCount;
       currentSkipped = [...res.skippedDuplicates];
       currentRestored = [...res.restoredNames];
+      currentUpdatedCones = [...(res.updatedConeNames || [])];
       setAccumulatedAddedCount(currentAdded);
       setAccumulatedSkippedNames(currentSkipped);
       setAccumulatedRestoredNames(currentRestored);
+      setAccumulatedUpdatedConeNames(currentUpdatedCones);
     }
 
     // 검색 결과 선택 대상도 없고 추가 성별/급수 선택이 필요한 신규 회원도 없는 경우: 즉시 완료
     if (nextAmbiguousGroups.length === 0 && nextNewDrafts.length === 0) {
-      if (currentAdded === 0 && currentSkipped.length > 0) {
+      if (currentAdded === 0 && currentUpdatedCones.length === 0 && currentSkipped.length > 0) {
         soundEffects.playScorePoint();
         setModalAlert(
           `입력하신 선수(${Array.from(new Set(currentSkipped)).join(', ')})는 이미 오늘 참가자 명단에 등록되어 있습니다.`
@@ -747,13 +801,19 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
         return;
       }
       soundEffects.playWhistle();
-      finalizeAndClose(currentAdded, currentSkipped, currentRestored);
+      finalizeAndClose(currentAdded, currentSkipped, currentRestored, currentUpdatedCones);
       return;
     }
 
     if (currentAdded > 0) {
       setStepBannerMessage(
-        `${currentAdded}명의 선수가 전체 회원 및 참가자 명단에 먼저 등록되었습니다.`
+        isLoggedIn
+          ? `${currentAdded}명의 선수가 전체 회원 및 참가자 명단에 먼저 등록되었습니다.`
+          : `${currentAdded}명의 선수가 참가자 명단에 먼저 등록되었습니다.`
+      );
+    } else if (currentUpdatedCones.length > 0) {
+      setStepBannerMessage(
+        `${currentUpdatedCones.length}명(${Array.from(new Set(currentUpdatedCones)).join(', ')})의 꼬깔 번호가 업데이트되었습니다.`
       );
     } else if (currentSkipped.length > 0) {
       setStepBannerMessage(
@@ -804,14 +864,26 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
 
   // Step 2: 동명이인이 1건일 때 [바로 선택] 클릭 시 즉시 등록하고 다음 단계로 진행
   const handleQuickSelectSingleDuplicate = (group: AmbiguousNameGroup, member: MasterMember) => {
+    const existingInToday = currentPlayers.find(
+      (p) =>
+        !isTestPlayer(p) &&
+        ((p.masterMemberId && p.masterMemberId === member.id) ||
+          (p.name.trim().toLowerCase() === member.name.trim().toLowerCase() &&
+            p.gender === member.gender &&
+            p.tier === member.tier))
+    );
     const isAlreadyInToday =
+      Boolean(existingInToday) ||
       participatingKeySet.has(`id__${member.id}`) ||
       participatingKeySet.has(
         `${member.name.trim().toLowerCase()}__${member.gender}__${member.tier}`
       );
+    const canConvertPendingToAttended =
+      Boolean(existingInToday?.attendancePending) && !isAttendanceCheckEnabled;
 
     if (
       isAlreadyInToday &&
+      !canConvertPendingToAttended &&
       !group.coneNumber &&
       ambiguousGroups.length === 1 &&
       newMemberDrafts.length === 0
@@ -840,10 +912,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       const nextAdded = accumulatedAddedCount + res.addedCount;
       const nextSkipped = [...accumulatedSkippedNames, ...res.skippedDuplicates];
       const nextRestored = [...accumulatedRestoredNames, ...res.restoredNames];
+      const nextUpdatedCones = [...accumulatedUpdatedConeNames, ...(res.updatedConeNames || [])];
 
       setAccumulatedAddedCount(nextAdded);
       setAccumulatedSkippedNames(nextSkipped);
       setAccumulatedRestoredNames(nextRestored);
+      setAccumulatedUpdatedConeNames(nextUpdatedCones);
 
       soundEffects.playWhistle();
       if (newMemberDrafts.length > 0) {
@@ -854,7 +928,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
         }
         setStep('new_members');
       } else {
-        finalizeAndClose(nextAdded, nextSkipped, nextRestored);
+        finalizeAndClose(nextAdded, nextSkipped, nextRestored, nextUpdatedCones);
       }
       return;
     }
@@ -904,6 +978,9 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
         setAccumulatedAddedCount((prev) => prev + res.addedCount);
         setAccumulatedSkippedNames((prev) => [...prev, ...res.skippedDuplicates]);
         setAccumulatedRestoredNames((prev) => [...prev, ...res.restoredNames]);
+        if (res.updatedConeNames && res.updatedConeNames.length > 0) {
+          setAccumulatedUpdatedConeNames((prev) => [...prev, ...res.updatedConeNames!]);
+        }
       }
       setStep('new_members');
     }
@@ -945,10 +1022,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     const nextAdded = accumulatedAddedCount + res.addedCount;
     const nextSkipped = [...accumulatedSkippedNames, ...res.skippedDuplicates];
     const nextRestored = [...accumulatedRestoredNames, ...res.restoredNames];
+    const nextUpdatedCones = [...accumulatedUpdatedConeNames, ...(res.updatedConeNames || [])];
 
     setAccumulatedAddedCount(nextAdded);
     setAccumulatedSkippedNames(nextSkipped);
     setAccumulatedRestoredNames(nextRestored);
+    setAccumulatedUpdatedConeNames(nextUpdatedCones);
 
     soundEffects.playWhistle();
 
@@ -960,7 +1039,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       }
       setStep('new_members');
     } else {
-      finalizeAndClose(nextAdded, nextSkipped, nextRestored);
+      finalizeAndClose(nextAdded, nextSkipped, nextRestored, nextUpdatedCones);
     }
   };
 
@@ -999,7 +1078,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       finalizeAndClose(
         accumulatedAddedCount,
         accumulatedSkippedNames,
-        accumulatedRestoredNames
+        accumulatedRestoredNames,
+        accumulatedUpdatedConeNames
       );
     }
   };
@@ -1021,7 +1101,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       finalizeAndClose(
         accumulatedAddedCount,
         accumulatedSkippedNames,
-        accumulatedRestoredNames
+        accumulatedRestoredNames,
+        accumulatedUpdatedConeNames
       );
       return;
     }
@@ -1065,9 +1146,10 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     const totalAdded = accumulatedAddedCount + res.addedCount;
     const totalSkipped = [...accumulatedSkippedNames, ...res.skippedDuplicates];
     const totalRestored = [...accumulatedRestoredNames, ...res.restoredNames];
+    const totalUpdatedCones = [...accumulatedUpdatedConeNames, ...(res.updatedConeNames || [])];
 
     soundEffects.playWhistle();
-    finalizeAndClose(totalAdded, totalSkipped, totalRestored);
+    finalizeAndClose(totalAdded, totalSkipped, totalRestored, totalUpdatedCones);
   };
 
   const completedNewDraftCount = newMemberDrafts.filter(
@@ -1080,20 +1162,20 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-150">
-      <div className="relative w-full max-w-2xl max-h-[90vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-100/85 dark:bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-150">
+      <div className="relative w-full max-w-2xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-300/80 dark:border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
         {/* Top Header */}
-        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800 bg-slate-950/60 flex flex-col gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-950/60 flex flex-col gap-2 shrink-0">
           {/* 1행: 상단 아이콘 + 참가자 일괄 등록 문구 + (데스크톱 배지) + 일괄 등록하기 버튼 + 닫기 버튼 (항상 같은 라인) */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
               <div
                 className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border ${
                   step === 'input'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
                     : step === 'duplicate_select'
-                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
-                    : 'bg-purple-500/10 border-purple-500/30 text-purple-400'
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400'
+                    : 'bg-purple-500/10 border-purple-500/30 text-purple-600 dark:text-purple-400'
                 }`}
               >
                 {step === 'input' ? (
@@ -1105,7 +1187,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                 )}
               </div>
 
-              <h2 className="text-sm sm:text-base font-bold text-white whitespace-nowrap">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white whitespace-nowrap">
                 {step === 'input'
                   ? '참가자 일괄 등록'
                   : step === 'duplicate_select'
@@ -1118,17 +1200,17 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowPamphlet(true)}
-                    className="px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 flex items-center gap-1 transition-all cursor-pointer active:scale-95 shadow-sm shadow-emerald-500/10 whitespace-nowrap"
+                    className="px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 flex items-center gap-1 transition-all cursor-pointer active:scale-95 shadow-sm shadow-emerald-500/10 whitespace-nowrap"
                     title="일괄등록 설명서 열기"
                   >
-                    <BookOpen className="w-3 h-3 text-emerald-400 shrink-0" />
+                    <BookOpen className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
                     <span>설명서</span>
                   </button>
                   <label
                     className={`px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold border flex items-center gap-1.5 transition-all cursor-pointer select-none whitespace-nowrap ${
                       isAttendanceCheckEnabled
-                        ? 'bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border-cyan-400/50 shadow-sm shadow-cyan-500/10'
-                        : 'bg-slate-800/80 hover:bg-slate-800 text-slate-400 border-slate-700'
+                        ? 'bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-700 dark:text-cyan-300 border-cyan-400/50 shadow-sm shadow-cyan-500/10'
+                        : 'bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700'
                     }`}
                     title="체크 시 일괄 등록된 선수가 참가자 명단에 출석 버튼(이름 빗금) 상태로 등록되며, 비체크 시 즉시 참가 등록됩니다"
                   >
@@ -1136,19 +1218,19 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                       type="checkbox"
                       checked={isAttendanceCheckEnabled}
                       onChange={(e) => handleToggleAttendanceCheck(e.target.checked)}
-                      className="w-3 h-3 rounded border-slate-600 text-cyan-400 focus:ring-cyan-400 focus:ring-offset-slate-900 accent-cyan-400 cursor-pointer"
+                      className="w-3 h-3 rounded border-slate-300 dark:border-slate-600 text-cyan-600 dark:text-cyan-400 focus:ring-cyan-400 focus:ring-offset-slate-900 accent-cyan-400 cursor-pointer"
                     />
                     <span>출석체크</span>
                   </label>
                 </div>
               )}
               {step === 'duplicate_select' && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0">
+                <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-mono font-bold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0">
                   동명이인 {ambiguousGroups.length}건
                 </span>
               )}
               {step === 'new_members' && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
+                <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-mono font-bold bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 whitespace-nowrap shrink-0">
                   신규 회원 {newMemberDrafts.length}명
                 </span>
               )}
@@ -1182,7 +1264,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                     onClose();
                   }
                 }}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
                 aria-label="참가자 일괄 등록 닫기"
               >
                 <X className="w-4 h-4" />
@@ -1196,17 +1278,17 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowPamphlet(true)}
-                className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 flex items-center gap-1 transition-all cursor-pointer active:scale-95 shadow-sm shadow-emerald-500/10 whitespace-nowrap"
+                className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 flex items-center gap-1 transition-all cursor-pointer active:scale-95 shadow-sm shadow-emerald-500/10 whitespace-nowrap"
                 title="일괄등록 설명서 열기"
               >
-                <BookOpen className="w-3 h-3 text-emerald-400 shrink-0" />
+                <BookOpen className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span>설명서</span>
               </button>
               <label
                 className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1.5 transition-all cursor-pointer select-none whitespace-nowrap ${
                   isAttendanceCheckEnabled
-                    ? 'bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border-cyan-400/50 shadow-sm shadow-cyan-500/10'
-                    : 'bg-slate-800/80 hover:bg-slate-800 text-slate-400 border-slate-700'
+                    ? 'bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-700 dark:text-cyan-300 border-cyan-400/50 shadow-sm shadow-cyan-500/10'
+                    : 'bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700'
                 }`}
                 title="체크 시 일괄 등록된 선수가 참가자 명단에 출석 버튼(이름 빗금) 상태로 등록되며, 비체크 시 즉시 참가 등록됩니다"
               >
@@ -1214,24 +1296,26 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                   type="checkbox"
                   checked={isAttendanceCheckEnabled}
                   onChange={(e) => handleToggleAttendanceCheck(e.target.checked)}
-                  className="w-3 h-3 rounded border-slate-600 text-cyan-400 focus:ring-cyan-400 focus:ring-offset-slate-900 accent-cyan-400 cursor-pointer"
+                  className="w-3 h-3 rounded border-slate-300 dark:border-slate-600 text-cyan-600 dark:text-cyan-400 focus:ring-cyan-400 focus:ring-offset-slate-900 accent-cyan-400 cursor-pointer"
                 />
                 <span>출석체크</span>
               </label>
             </div>
           ) : (
-            <p className="text-[11px] sm:text-xs text-slate-400 truncate">
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
               {step === 'duplicate_select'
                 ? '전체 회원에 동일한 이름의 선수가 2명 이상 있습니다. 등록할 선수를 선택해 주세요.'
-                : '전체 회원에 없는 신규 회원입니다. 성별/급수를 선택하면 전체 회원 및 참가자에 동시 등록됩니다.'}
+                : isLoggedIn
+                  ? '전체 회원에 없는 신규 회원입니다. 성별/급수를 선택하면 전체 회원 및 참가자에 동시 등록됩니다.'
+                  : '성별과 급수를 선택하면 참가자 명단에 등록됩니다.'}
             </p>
           )}
         </div>
 
         {/* Step Progress Banner (이전 단계에서 먼저 등록된 인원 안내) */}
         {stepBannerMessage && (
-          <div className="px-5 py-2.5 bg-emerald-500/15 border-b border-emerald-500/30 flex items-center gap-2 text-xs text-emerald-300 shrink-0">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div className="px-5 py-2.5 bg-emerald-500/15 border-b border-emerald-500/30 flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 shrink-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span className="font-medium">{stepBannerMessage}</span>
           </div>
         )}
@@ -1244,13 +1328,15 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
               <div>
                 <div className="flex items-center justify-between mb-1.5 flex-wrap gap-2">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <label className="text-xs font-bold text-slate-300">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
                       참가자 명단 입력
                     </label>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center gap-1 whitespace-nowrap">
-                      <Sparkles className="w-3 h-3 text-purple-400 shrink-0" />
-                      <span>전체회원 {masterMembers.length}명 동기화</span>
-                    </span>
+                    {isLoggedIn && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold bg-purple-500/20 text-purple-700 dark:text-purple-300 border border-purple-500/30 flex items-center gap-1 whitespace-nowrap">
+                        <Sparkles className="w-3 h-3 text-purple-600 dark:text-purple-400 shrink-0" />
+                        <span>전체회원 {masterMembers.length}명 동기화</span>
+                      </span>
+                    )}
                   </div>
                   {bulkText && (
                     <button
@@ -1259,7 +1345,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         setBulkText('');
                         textareaRef.current?.focus();
                       }}
-                      className="text-[11px] text-slate-400 hover:text-rose-400 flex items-center gap-1 cursor-pointer transition-colors"
+                      className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       <RotateCcw className="w-3 h-3" />
                       <span>입력 지우기</span>
@@ -1272,32 +1358,32 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                   value={bulkText}
                   onChange={(e) => setBulkText(e.target.value)}
                   placeholder={`예시 1 (이름만 / 꼬깔번호 함께 입력):\n홍길동 12, 김철수5, 이영희\n\n예시 2 (띄어쓰기만으로 선수이름 성별 급수 입력):\n박지성 남 A, 손흥민 10 남 S, 김연경 여 B (박지성/남/A 도 가능)`}
-                  className="w-full p-3.5 bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none leading-relaxed resize-y"
+                  className="w-full p-3.5 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-500 focus:outline-none leading-relaxed resize-y"
                 />
               </div>
 
               {/* Real-time Classification Preview */}
-              <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="p-3 rounded-xl bg-slate-100/90 dark:bg-slate-950/90 border border-slate-200/90 dark:border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2">
-                  <span className="text-slate-400 font-semibold">실시간 분석:</span>
-                  <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-white font-mono font-bold">
+                  <span className="text-slate-500 dark:text-slate-400 font-semibold">실시간 분석:</span>
+                  <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-mono font-bold">
                     총 {livePreview.totalCount}명
                   </span>
                   {livePreview.coneCount > 0 && (
-                    <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono font-bold text-[11px]">
+                    <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-700 dark:text-amber-300 font-mono font-bold text-[11px]">
                       꼬깔번호 {livePreview.coneCount}명
                     </span>
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold text-[11px]">
+                  <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-semibold text-[11px]">
                     회원 즉시 매칭 {livePreview.exactOneCount}명
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded-lg border font-semibold text-[11px] ${
                       livePreview.duplicateCount > 0
-                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-500'
+                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500'
                     }`}
                   >
                     동명이인 선택 {livePreview.duplicateCount}명
@@ -1305,8 +1391,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                   <span
                     className={`px-2 py-0.5 rounded-lg border font-semibold text-[11px] ${
                       livePreview.newMemberCount > 0
-                        ? 'bg-purple-500/20 border-purple-500/40 text-purple-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-500'
+                        ? 'bg-purple-500/20 border-purple-500/40 text-purple-700 dark:text-purple-300'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500'
                     }`}
                   >
                     신규 회원 {livePreview.newMemberCount}명
@@ -1316,11 +1402,11 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
             </div>
 
             {/* Footer */}
-            <div className="px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 flex items-center justify-end gap-2 shrink-0">
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950/80 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
               >
                 닫기
               </button>
@@ -1337,18 +1423,18 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                 return (
                   <div
                     key={group.key}
-                    className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-3"
+                    className="p-4 rounded-2xl bg-slate-100/70 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-3"
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-sm font-bold text-white">
+                        <span className="text-sm font-bold text-slate-900 dark:text-white">
                           '{group.searchName}' 전체 회원 검색 결과
                         </span>
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30">
                           동명이인 {group.matchedMembers.length}명
                         </span>
                         {group.coneNumber && (
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-500/25 text-amber-200 border border-amber-400/50">
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-500/25 text-amber-800 dark:text-amber-200 border border-amber-400/50">
                             꼬깔 {group.coneNumber}
                           </span>
                         )}
@@ -1357,7 +1443,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                       <button
                         type="button"
                         onClick={() => handleSendAmbiguousToNewMember(group)}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 flex items-center gap-1 transition-all cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-purple-500/15 hover:bg-purple-500/25 text-purple-700 dark:text-purple-300 border border-purple-500/30 flex items-center gap-1 transition-all cursor-pointer"
                         title="목록에 없는 새로운 동명이인인 경우 신규 회원 등록 메뉴로 이동"
                       >
                         <UserPlus className="w-3 h-3" />
@@ -1385,10 +1471,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                             }}
                             className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-all ${
                               isSelected
-                                ? 'bg-emerald-950/40 border-emerald-400 ring-1 ring-emerald-400/50 shadow-md'
+                                ? isDarkMode
+                                  ? 'bg-emerald-950/40 border-emerald-400 ring-1 ring-emerald-400/50 shadow-md'
+                                  : 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500/35 shadow-sm'
                                 : isAlreadyPlaying
-                                ? 'bg-slate-900/50 border-slate-800/80 opacity-75'
-                                : 'bg-slate-900/90 border-slate-800 hover:border-emerald-500/50'
+                                ? 'bg-white/50 dark:bg-slate-900/50 border-slate-200/80 dark:border-slate-800/80 opacity-75'
+                                : 'bg-white/90 dark:bg-slate-900/90 border-slate-200 dark:border-slate-800 hover:border-emerald-500/50'
                             } ${ambiguousGroups.length > 1 ? 'cursor-pointer' : ''}`}
                           >
                             <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -1400,12 +1488,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                                     handleToggleDuplicateMember(group.key, member.id)
                                   }
                                   onClick={(e) => e.stopPropagation()}
-                                  className="w-4 h-4 rounded border-slate-600 text-emerald-400 accent-emerald-400 cursor-pointer"
+                                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-emerald-600 dark:text-emerald-400 accent-emerald-400 cursor-pointer"
                                 />
                               )}
                               <span
                                 className={`text-sm font-bold truncate ${
-                                  member.gender === 'M' ? 'text-blue-400' : 'text-pink-400'
+                                  member.gender === 'M' ? 'text-blue-600 dark:text-blue-400' : 'text-pink-600 dark:text-pink-400'
                                 }`}
                               >
                                 {member.name}
@@ -1414,8 +1502,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                               <span
                                 className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
                                   member.gender === 'M'
-                                    ? 'bg-blue-500/15 border-blue-500/30 text-blue-300'
-                                    : 'bg-pink-500/15 border-pink-500/30 text-pink-300'
+                                    ? 'bg-blue-500/15 border-blue-500/30 text-blue-700 dark:text-blue-300'
+                                    : 'bg-pink-500/15 border-pink-500/30 text-pink-700 dark:text-pink-300'
                                 }`}
                               >
                                 {member.gender === 'M' ? '남성' : '여성'}
@@ -1426,7 +1514,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                                 {tierMeta.short}
                               </span>
                               {isAlreadyPlaying && (
-                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300 dark:border-slate-700">
                                   오늘 참가 중
                                 </span>
                               )}
@@ -1442,8 +1530,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                                   }}
                                   className={`px-2.5 py-1.5 font-bold text-xs rounded-xl border transition-all cursor-pointer ${
                                     isSelected
-                                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300'
-                                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
                                   }`}
                                   title="동명이인 여러 명을 동시에 선택할 때 체크"
                                 >
@@ -1483,8 +1571,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
             </div>
 
             {/* Footer for Step 2 */}
-            <div className="px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 flex items-center justify-between gap-2 shrink-0 flex-wrap">
-              <span className="text-xs text-slate-400">
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950/80 flex items-center justify-between gap-2 shrink-0 flex-wrap">
+              <span className="text-xs text-slate-500 dark:text-slate-400">
                 {newMemberDrafts.length > 0
                   ? `선택 완료 후 신규 회원(${newMemberDrafts.length}명) 등록 메뉴로 이어집니다.`
                   : '등록할 회원의 [선택] 버튼을 눌러주세요.'}
@@ -1499,11 +1587,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                       finalizeAndClose(
                         accumulatedAddedCount,
                         accumulatedSkippedNames,
-                        accumulatedRestoredNames
+                        accumulatedRestoredNames,
+                        accumulatedUpdatedConeNames
                       );
                     }
                   }}
-                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
                 >
                   {newMemberDrafts.length > 0 ? '건너뛰고 신규 회원 등록' : '닫기'}
                 </button>
@@ -1530,35 +1619,35 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
             className="flex-1 flex flex-col overflow-hidden"
           >
             {/* Quick Bulk Apply Bar (일괄 성별/급수 선택 도우미) */}
-            <div className="px-5 py-2.5 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <span className="text-[11px] font-bold text-purple-300 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+            <div className="px-5 py-2.5 bg-slate-100/90 dark:bg-slate-950/90 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <span className="text-[11px] font-bold text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
                 <span>전체 신규 회원 일괄 선택:</span>
               </span>
 
               <div className="flex flex-wrap items-center gap-2">
                 {/* Bulk Gender */}
-                <div className="flex items-center gap-1 bg-slate-900 px-1.5 py-1 rounded-lg border border-slate-800">
-                  <span className="text-[10px] text-slate-400 mr-0.5">전체 성별</span>
+                <div className="flex items-center gap-1 bg-white dark:bg-slate-900 px-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 mr-0.5">전체 성별</span>
                   <button
                     type="button"
                     onClick={() => handleApplyAllNewGender('M')}
-                    className="px-2 py-0.5 text-[11px] font-bold rounded bg-blue-500/15 hover:bg-blue-500/30 text-blue-300 border border-blue-500/30 transition-colors cursor-pointer"
+                    className="px-2 py-0.5 text-[11px] font-bold rounded bg-blue-500/15 hover:bg-blue-500/30 text-blue-700 dark:text-blue-300 border border-blue-500/30 transition-colors cursor-pointer"
                   >
                     남성
                   </button>
                   <button
                     type="button"
                     onClick={() => handleApplyAllNewGender('F')}
-                    className="px-2 py-0.5 text-[11px] font-bold rounded bg-pink-500/15 hover:bg-pink-500/30 text-pink-300 border border-pink-500/30 transition-colors cursor-pointer"
+                    className="px-2 py-0.5 text-[11px] font-bold rounded bg-pink-500/15 hover:bg-pink-500/30 text-pink-700 dark:text-pink-300 border border-pink-500/30 transition-colors cursor-pointer"
                   >
                     여성
                   </button>
                 </div>
 
                 {/* Bulk Tier */}
-                <div className="flex items-center gap-1 bg-slate-900 px-1.5 py-1 rounded-lg border border-slate-800 overflow-x-auto">
-                  <span className="text-[10px] text-slate-400 mr-0.5">전체 급수</span>
+                <div className="flex items-center gap-1 bg-white dark:bg-slate-900 px-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 mr-0.5">전체 급수</span>
                   {(['S', 'A', 'B', 'C', 'D', 'Beginner'] as Tier[]).map((t) => {
                     const meta = TIER_LABELS[t];
                     return (
@@ -1585,8 +1674,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                     key={draft.id}
                     className={`p-3 rounded-xl border transition-all flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 ${
                       isComplete
-                        ? 'bg-slate-950/90 border-emerald-500/40'
-                        : 'bg-slate-950/70 border-slate-800'
+                        ? 'bg-slate-100/90 dark:bg-slate-950/90 border-emerald-500/40'
+                        : 'bg-slate-100/70 dark:bg-slate-950/70 border-slate-200 dark:border-slate-800'
                     }`}
                   >
                     {/* Left: Index + Name + Cone Number */}
@@ -1594,8 +1683,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                       <span
                         className={`w-6 h-6 rounded-lg text-xs font-mono font-bold flex items-center justify-center shrink-0 ${
                           isComplete
-                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                            : 'bg-slate-800 text-slate-400'
+                            ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
                         }`}
                       >
                         {idx + 1}
@@ -1605,7 +1694,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         value={draft.name}
                         onChange={(e) => handleUpdateDraftName(draft.id, e.target.value)}
                         placeholder="신규 회원 이름"
-                        className="flex-1 min-w-0 px-3 py-1.5 bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl text-xs sm:text-sm font-bold text-white focus:outline-none"
+                        className="flex-1 min-w-0 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl text-xs sm:text-sm font-bold text-slate-900 dark:text-white focus:outline-none"
                       />
                       <input
                         type="text"
@@ -1613,21 +1702,21 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         onChange={(e) => handleUpdateDraftCone(draft.id, e.target.value)}
                         placeholder="꼬깔"
                         title="꼬깔 번호 (선택)"
-                        className="w-14 px-2 py-1.5 bg-slate-900 border border-amber-500/40 focus:border-amber-400 rounded-xl text-xs sm:text-sm font-mono font-bold text-amber-300 placeholder-slate-500 text-center focus:outline-none shrink-0"
+                        className="w-14 px-2 py-1.5 bg-white dark:bg-slate-900 border border-amber-500/40 focus:border-amber-400 rounded-xl text-xs sm:text-sm font-mono font-bold text-amber-700 dark:text-amber-300 placeholder-slate-500 text-center focus:outline-none shrink-0"
                       />
                     </div>
 
                     {/* Right: Gender + Tier + Remove */}
                     <div className="flex items-center justify-between sm:justify-end gap-2 flex-wrap shrink-0">
                       {/* Gender Selector */}
-                      <div className="flex items-center bg-slate-900 p-0.5 rounded-xl border border-slate-700 shrink-0">
+                      <div className="flex items-center bg-white dark:bg-slate-900 p-0.5 rounded-xl border border-slate-300 dark:border-slate-700 shrink-0">
                         <button
                           type="button"
                           onClick={() => handleUpdateDraftGender(draft.id, 'M')}
                           className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
                             draft.gender === 'M'
-                              ? 'bg-blue-500/25 text-blue-300 border border-blue-500/50 shadow-sm'
-                              : 'text-slate-400 hover:text-slate-200'
+                              ? 'bg-blue-500/25 text-blue-700 dark:text-blue-300 border border-blue-500/50 shadow-sm'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                           }`}
                         >
                           남성
@@ -1637,8 +1726,8 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                           onClick={() => handleUpdateDraftGender(draft.id, 'F')}
                           className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
                             draft.gender === 'F'
-                              ? 'bg-pink-500/25 text-pink-300 border border-pink-500/50 shadow-sm'
-                              : 'text-slate-400 hover:text-slate-200'
+                              ? 'bg-pink-500/25 text-pink-700 dark:text-pink-300 border border-pink-500/50 shadow-sm'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                           }`}
                         >
                           여성
@@ -1658,7 +1747,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                               className={`px-2 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
                                 isSelected
                                   ? `${meta.bg} ${meta.color} ring-2 ring-emerald-400 shadow-sm`
-                                  : 'border-slate-800 text-slate-500 bg-slate-900 hover:text-slate-300'
+                                  : 'border-slate-200 dark:border-slate-800 text-slate-500 bg-white dark:bg-slate-900 hover:text-slate-800 dark:hover:text-slate-300'
                               }`}
                             >
                               {meta.short}
@@ -1672,7 +1761,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         type="button"
                         onClick={() => handleRemoveDraft(draft.id)}
                         title="이 신규 회원 등록 제외"
-                        className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                        className="p-1.5 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -1683,14 +1772,14 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
             </div>
 
             {/* Footer for Step 3 */}
-            <div className="px-5 py-3.5 border-t border-slate-800 bg-slate-950/80 flex items-center justify-between gap-2 shrink-0 flex-wrap">
-              <div className="text-xs text-slate-400">
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950/80 flex items-center justify-between gap-2 shrink-0 flex-wrap">
+              <div className="text-xs text-slate-500 dark:text-slate-400">
                 성별/급수 선택 완료:{' '}
                 <strong
                   className={`font-mono ${
                     completedNewDraftCount === newMemberDrafts.length
-                      ? 'text-emerald-400'
-                      : 'text-amber-400'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
                   }`}
                 >
                   {completedNewDraftCount}/{newMemberDrafts.length}명
@@ -1704,10 +1793,11 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                     finalizeAndClose(
                       accumulatedAddedCount,
                       accumulatedSkippedNames,
-                      accumulatedRestoredNames
+                      accumulatedRestoredNames,
+                      accumulatedUpdatedConeNames
                     );
                   }}
-                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
                 >
                   취소
                 </button>
@@ -1726,134 +1816,374 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
         {/* 일괄등록 설명서 팜플렛 모달 */}
         {showPamphlet && (
           <div
-            className="fixed inset-0 z-[115] flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-sm animate-in fade-in duration-150"
+            data-pamphlet-theme={isDarkMode ? 'dark' : 'night'}
+            className={`fixed inset-0 z-[115] flex items-center justify-center p-3 sm:p-4 backdrop-blur-sm animate-in fade-in duration-150 ${
+              isDarkMode ? 'bg-slate-950/85' : 'bg-slate-900/40'
+            }`}
             onClick={() => setShowPamphlet(false)}
           >
             <div
-              className="relative w-full max-w-lg bg-slate-900 border border-emerald-500/30 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-in zoom-in-95 duration-150"
+              className={`relative w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-in zoom-in-95 duration-150 border ${
+                isDarkMode
+                  ? 'bg-slate-900 border-emerald-500/30'
+                  : 'bg-white border-emerald-300/80'
+              }`}
               onClick={(e) => e.stopPropagation()}
             >
               {/* Pamphlet Header */}
-              <div className="px-5 py-3.5 bg-gradient-to-r from-emerald-950/80 via-slate-900 to-purple-950/60 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div
+                className={`px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0 ${
+                  isDarkMode
+                    ? 'bg-gradient-to-r from-emerald-950/80 via-slate-900 to-purple-950/60 border-slate-800'
+                    : 'bg-gradient-to-r from-emerald-50 via-white to-purple-50 border-slate-200'
+                }`}
+              >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center shrink-0">
+                  <div
+                    className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 ${
+                      isDarkMode
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
+                        : 'bg-emerald-100 border-emerald-300 text-emerald-700'
+                    }`}
+                  >
                     <BookOpen className="w-4 h-4" />
                   </div>
-                  <h3 className="text-base font-bold text-white truncate">
+                  <h3
+                    className={`text-base font-bold truncate ${
+                      isDarkMode ? 'text-white' : 'text-slate-900'
+                    }`}
+                  >
                     참가자 일괄등록 설명서
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowPamphlet(false)}
-                  className="w-8 h-8 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundEffects.playScorePoint();
+                      toggleThemeMode();
+                    }}
+                    title={isDarkMode ? 'Night 모드로 전환' : 'Dark 모드로 전환'}
+                    aria-label={isDarkMode ? 'Night 모드로 전환' : 'Dark 모드로 전환'}
+                    className={`px-2.5 h-8 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+                      isDarkMode
+                        ? 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-amber-300'
+                        : 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
+                    }`}
+                  >
+                    {isDarkMode ? (
+                      <>
+                        <Moon className="w-3.5 h-3.5 text-indigo-300" />
+                        <span>Dark</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sun className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Night</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPamphlet(false)}
+                    aria-label="참가자 일괄등록 설명서 닫기"
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                      isDarkMode
+                        ? 'bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white'
+                        : 'bg-slate-100 hover:bg-slate-200 text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               {/* Pamphlet Body (요점 정리) */}
-              <div className="p-4 sm:p-5 overflow-y-auto space-y-2.5 text-xs text-slate-300">
+              <div
+                className={`p-4 sm:p-5 overflow-y-auto space-y-2.5 text-xs ${
+                  isDarkMode ? 'text-slate-300' : 'text-slate-700'
+                }`}
+              >
                 {/* 출석체크 연동 안내 (핵심 신규 기능) */}
-                <div className="p-3 rounded-xl bg-cyan-950/35 border border-cyan-500/40 flex flex-col gap-1.5">
-                  <div className="font-bold text-cyan-300 flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-cyan-400 shrink-0 stroke-[2.5]" />
+                <div
+                  className={`p-3 rounded-xl border flex flex-col gap-1.5 ${
+                    isDarkMode
+                      ? 'bg-cyan-950/35 border-cyan-500/40'
+                      : 'bg-cyan-50/90 border-cyan-300/80'
+                  }`}
+                >
+                  <div
+                    className={`font-bold flex items-center gap-1.5 ${
+                      isDarkMode ? 'text-cyan-300' : 'text-cyan-800'
+                    }`}
+                  >
+                    <Check
+                      className={`w-3.5 h-3.5 shrink-0 stroke-[2.5] ${
+                        isDarkMode ? 'text-cyan-400' : 'text-cyan-600'
+                      }`}
+                    />
                     <span>[출석체크] 체크버튼 &amp; 참가 순서 자동 정렬</span>
                   </div>
-                  <ul className="text-slate-300 text-[11px] space-y-1 leading-relaxed">
+                  <ul
+                    className={`text-[11px] space-y-1 leading-relaxed ${
+                      isDarkMode ? 'text-slate-300' : 'text-slate-700'
+                    }`}
+                  >
                     <li>
-                      • <strong className="text-cyan-200">체크 상태 (기본):</strong> 일괄 등록 시 참가자 명단에 <strong className="text-white">반투명 빗금</strong>이 쳐진 미출석 상태로 등록되며, <code className="text-cyan-300">[🏸 콕제출]</code> 전에 <code className="text-cyan-300 font-bold">[출석]</code> 버튼이 먼저 표시됩니다.
+                      •{' '}
+                      <strong className={isDarkMode ? 'text-cyan-200' : 'text-cyan-900'}>
+                        체크 상태 (기본):
+                      </strong>{' '}
+                      일괄 등록 시 참가자 명단에{' '}
+                      <strong className={isDarkMode ? 'text-white' : 'text-slate-900'}>
+                        반투명 빗금
+                      </strong>
+                      이 쳐진 미출석 상태로 등록되며,{' '}
+                      <code className={isDarkMode ? 'text-amber-300' : 'text-amber-800 font-semibold'}>
+                        [✓ 콕제출]
+                      </code>{' '}
+                      버튼과 함께{' '}
+                      <code className={isDarkMode ? 'text-cyan-300 font-bold' : 'text-cyan-800 font-bold'}>
+                        [✓ 출석]
+                      </code>{' '}
+                      버튼이 표시됩니다. (완료 시 체크 표시로 전환되며 다시 눌러 되돌릴 수 있습니다.)
                     </li>
                     <li>
-                      • <strong className="text-cyan-200">오름차순 등록:</strong> 선수가 도착해 <code className="text-cyan-300 font-bold">[출석]</code>을 누르면 누른 순서대로 <strong className="text-emerald-300">1, 2, 3... 오름차순 참가 순서</strong>로 등록됩니다. (미출석 선수는 코트 현황·게임 목록에 표시되지 않습니다.)
+                      •{' '}
+                      <strong className={isDarkMode ? 'text-cyan-200' : 'text-cyan-900'}>
+                        오름차순 등록:
+                      </strong>{' '}
+                      선수가 도착해{' '}
+                      <code className={isDarkMode ? 'text-cyan-300 font-bold' : 'text-cyan-800 font-bold'}>
+                        [출석]
+                      </code>
+                      을 누르면 누른 순서대로{' '}
+                      <strong className={isDarkMode ? 'text-emerald-300' : 'text-emerald-700'}>
+                        1, 2, 3... 오름차순 참가 순서
+                      </strong>
+                      로 등록됩니다. (미출석 선수는 코트 현황·게임 목록에 표시되지 않습니다.)
                     </li>
                     <li>
-                      • <strong className="text-cyan-200">꼬깔확인 &amp; 지각 연동:</strong> 상단 <code className="text-amber-300">[꼬깔확인]</code> 체크 시 출석 버튼을 누르면 꼬깔 번호 입력창이 열리며, 첫 게임 배정 20분 뒤 출석 시 지각 보정이 자동 적용됩니다.
+                      •{' '}
+                      <strong className={isDarkMode ? 'text-cyan-200' : 'text-cyan-900'}>
+                        꼬깔확인 &amp; 지각 연동:
+                      </strong>{' '}
+                      상단{' '}
+                      <code className={isDarkMode ? 'text-amber-300' : 'text-amber-800 font-semibold'}>
+                        [꼬깔확인]
+                      </code>{' '}
+                      체크 시 출석 버튼을 누르면 꼬깔 번호 입력창이 열리며, 첫 게임 배정 20분 뒤 출석 시 지각 보정이 자동 적용됩니다.
                     </li>
                     <li>
-                      • <strong className="text-slate-200">비체크 상태:</strong> 출석 확인 단계 없이 일괄 등록 즉시 참가자 명단에 정식 등록됩니다.
+                      •{' '}
+                      <strong className={isDarkMode ? 'text-slate-200' : 'text-slate-900'}>
+                        비체크 상태:
+                      </strong>{' '}
+                      출석 확인 단계 없이 일괄 등록 즉시 참가자 명단에 정식 등록됩니다.
                     </li>
                   </ul>
                 </div>
 
                 {/* 1. 이름만 입력 */}
-                <div className="p-3 rounded-xl bg-slate-950/80 border border-purple-500/30 flex flex-col gap-1">
-                  <div className="font-bold text-purple-300 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                <div
+                  className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                    isDarkMode
+                      ? 'bg-slate-950/80 border-purple-500/30'
+                      : 'bg-purple-50/70 border-purple-200/90'
+                  }`}
+                >
+                  <div
+                    className={`font-bold flex items-center gap-1.5 ${
+                      isDarkMode ? 'text-purple-300' : 'text-purple-800'
+                    }`}
+                  >
+                    <Sparkles
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isDarkMode ? 'text-purple-400' : 'text-purple-600'
+                      }`}
+                    />
                     <span>1. 이름만 입력 → 전체회원 자동 매칭</span>
                   </div>
-                  <p className="text-slate-400 text-[11px]">
+                  <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                     전체회원에서 이름·성별·급수를 찾아 참가자로 즉시 등록합니다.{' '}
-                    <span className="font-mono text-purple-200">(예: 홍길동, 김철수)</span>
+                    <span className={`font-mono ${isDarkMode ? 'text-purple-200' : 'text-purple-900 font-semibold'}`}>
+                      (예: 홍길동, 김철수)
+                    </span>
                   </p>
                 </div>
 
                 {/* 2. 꼬깔번호 입력 */}
-                <div className="p-3 rounded-xl bg-slate-950/80 border border-amber-500/30 flex flex-col gap-1">
-                  <div className="font-bold text-amber-300 flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <div
+                  className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                    isDarkMode
+                      ? 'bg-slate-950/80 border-amber-500/30'
+                      : 'bg-amber-50/75 border-amber-200/90'
+                  }`}
+                >
+                  <div
+                    className={`font-bold flex items-center gap-1.5 ${
+                      isDarkMode ? 'text-amber-300' : 'text-amber-800'
+                    }`}
+                  >
+                    <Check
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isDarkMode ? 'text-amber-400' : 'text-amber-600'
+                      }`}
+                    />
                     <span>2. 이름 뒤 숫자 → 꼬깔번호 등록</span>
                   </div>
-                  <p className="text-slate-400 text-[11px]">
+                  <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                     이름 뒤 숫자는 오늘의 꼬깔번호로 자동 지정됩니다.{' '}
-                    <span className="font-mono text-amber-200">(예: 홍길동 12, 김철수7)</span>
+                    <span className={`font-mono ${isDarkMode ? 'text-amber-200' : 'text-amber-900 font-semibold'}`}>
+                      (예: 홍길동 12, 김철수7)
+                    </span>
                   </p>
                 </div>
 
                 {/* 3. 동명이인 & 4. 미등록 이름 */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="p-3 rounded-xl bg-slate-950/80 border border-sky-500/30 flex flex-col gap-1">
-                    <div className="font-bold text-sky-300 flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <div
+                    className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                      isDarkMode
+                        ? 'bg-slate-950/80 border-sky-500/30'
+                        : 'bg-sky-50/75 border-sky-200/90'
+                    }`}
+                  >
+                    <div
+                      className={`font-bold flex items-center gap-1.5 ${
+                        isDarkMode ? 'text-sky-300' : 'text-sky-800'
+                      }`}
+                    >
+                      <Users
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isDarkMode ? 'text-sky-400' : 'text-sky-600'
+                        }`}
+                      />
                       <span>3. 동명이인 (2명 이상)</span>
                     </div>
-                    <p className="text-slate-400 text-[11px]">
+                    <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                       검색 결과 화면에서 대상 회원을 선택하거나 신규 동명이인으로 등록합니다.
                     </p>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-slate-950/80 border border-indigo-500/30 flex flex-col gap-1">
-                    <div className="font-bold text-indigo-300 flex items-center gap-1.5">
-                      <UserPlus className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <div
+                    className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                      isDarkMode
+                        ? 'bg-slate-950/80 border-indigo-500/30'
+                        : 'bg-indigo-50/75 border-indigo-200/90'
+                    }`}
+                  >
+                    <div
+                      className={`font-bold flex items-center gap-1.5 ${
+                        isDarkMode ? 'text-indigo-300' : 'text-indigo-800'
+                      }`}
+                    >
+                      <UserPlus
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isDarkMode ? 'text-indigo-400' : 'text-indigo-600'
+                        }`}
+                      />
                       <span>4. 미등록 이름 입력</span>
                     </div>
-                    <p className="text-slate-400 text-[11px]">
+                    <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
                       성별·급수 선택 화면이 열리며, 전체회원과 참가자에 동시 등록됩니다.
                     </p>
                   </div>
                 </div>
 
                 {/* 5. 이름 성별 급수 직접 입력 */}
-                <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/40 flex flex-col gap-1">
-                  <div className="font-bold text-emerald-300 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <div
+                  className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                    isDarkMode
+                      ? 'bg-emerald-950/30 border-emerald-500/40'
+                      : 'bg-emerald-50/90 border-emerald-300/80'
+                  }`}
+                >
+                  <div
+                    className={`font-bold flex items-center gap-1.5 ${
+                      isDarkMode ? 'text-emerald-300' : 'text-emerald-800'
+                    }`}
+                  >
+                    <CheckCircle2
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isDarkMode ? 'text-emerald-400' : 'text-emerald-600'
+                      }`}
+                    />
                     <span>5. 이름 성별 급수 입력 → 신규회원 + 참가자 즉시 등록</span>
                   </div>
-                  <p className="text-slate-300 text-[11px]">
-                    띄어쓰기 또는 <code className="text-emerald-300">/</code>로 구분 시 확인 단계 없이 즉시 등록됩니다.
+                  <p className={`text-[11px] ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                    띄어쓰기 또는{' '}
+                    <code className={isDarkMode ? 'text-emerald-300' : 'text-emerald-800 font-bold'}>
+                      /
+                    </code>
+                    로 구분 시 확인 단계 없이 즉시 등록됩니다.
                   </p>
-                  <div className="font-mono text-[11px] text-emerald-200 pt-0.5">
+                  <div
+                    className={`font-mono text-[11px] pt-0.5 ${
+                      isDarkMode ? 'text-emerald-200' : 'text-emerald-900 font-semibold'
+                    }`}
+                  >
                     예: 박지성 남 A, 손흥민 10 남 S, 김연아/여/B
                   </div>
                 </div>
 
                 {/* 입력 팁 요약 */}
-                <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-[11px] text-slate-400 space-y-1">
+                <div
+                  className={`p-3 rounded-xl border text-[11px] space-y-1 ${
+                    isDarkMode
+                      ? 'bg-slate-950/70 border-slate-800 text-slate-400'
+                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
                   <div>
-                    • <strong className="text-slate-200">구분:</strong> 줄바꿈, 쉼표(<code className="text-slate-200">,</code>), 띄어쓰기 혼용 가능 · 앞 번호(<code className="text-slate-200">1. 홍길동</code>) 자동 제거
+                    •{' '}
+                    <strong className={isDarkMode ? 'text-slate-200' : 'text-slate-900'}>
+                      구분:
+                    </strong>{' '}
+                    줄바꿈, 쉼표(
+                    <code className={isDarkMode ? 'text-slate-200' : 'text-slate-900 font-semibold'}>
+                      ,
+                    </code>
+                    ), 띄어쓰기 혼용 가능 · 앞 번호(
+                    <code className={isDarkMode ? 'text-slate-200' : 'text-slate-900 font-semibold'}>
+                      1. 홍길동
+                    </code>
+                    ) 자동 제거
                   </div>
                   <div>
-                    • <strong className="text-slate-200">인식:</strong> 성별(<code className="text-slate-200">남/여, M/F</code>) · 급수(<code className="text-slate-200">S, A, B, C, D, E, 초심</code>) 자동 인식
+                    •{' '}
+                    <strong className={isDarkMode ? 'text-slate-200' : 'text-slate-900'}>
+                      인식:
+                    </strong>{' '}
+                    성별(
+                    <code className={isDarkMode ? 'text-slate-200' : 'text-slate-900 font-semibold'}>
+                      남/여, M/F
+                    </code>
+                    ) · 급수(
+                    <code className={isDarkMode ? 'text-slate-200' : 'text-slate-900 font-semibold'}>
+                      S, A, B, C, D, E, 초심
+                    </code>
+                    ) 자동 인식
                   </div>
                 </div>
               </div>
 
               {/* Pamphlet Footer */}
-              <div className="px-5 py-3 bg-slate-950 border-t border-slate-800 flex items-center justify-end shrink-0">
+              <div
+                className={`px-5 py-3 border-t flex items-center justify-end shrink-0 ${
+                  isDarkMode
+                    ? 'bg-slate-950 border-slate-800'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => setShowPamphlet(false)}
-                  className="px-5 py-2 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs transition-all cursor-pointer active:scale-95"
+                  className={`px-5 py-2 rounded-xl font-bold text-xs transition-all cursor-pointer active:scale-95 ${
+                    isDarkMode
+                      ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950'
+                      : 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-sm'
+                  }`}
                 >
                   확인
                 </button>
@@ -1865,18 +2195,18 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
         {/* In-Modal Alert Dialog */}
         {modalAlert && (
           <div
-            className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+            className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
             onClick={() => setModalAlert(null)}
           >
             <div
-              className="relative w-full max-w-sm bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150"
+              className="relative w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto mb-3.5 shadow-sm shadow-amber-500/20">
+              <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 mx-auto mb-3.5 shadow-sm shadow-amber-500/20">
                 <AlertCircle className="w-6 h-6" />
               </div>
-              <h4 className="text-base font-bold text-white mb-2">알림</h4>
-              <p className="text-sm text-slate-300 leading-relaxed mb-5 whitespace-pre-line font-medium">
+              <h4 className="text-base font-bold text-slate-900 dark:text-white mb-2">알림</h4>
+              <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed mb-5 whitespace-pre-line font-medium">
                 {modalAlert}
               </p>
               <button

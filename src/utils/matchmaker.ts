@@ -1,4 +1,28 @@
-import { Player, CourtMatch, MatchRound, MatchOptions, MatchmakingMode, Gender, Tier, TIER_SCORES, isPlayerLastMatchCompleted } from '../types';
+import {
+  Player,
+  CourtMatch,
+  MatchRound,
+  MatchOptions,
+  MatchmakingMode,
+  GenderPriority,
+  Gender,
+  Tier,
+  TIER_SCORES,
+  isPlayerLastMatchCompleted,
+  getEffectiveGenderPriority,
+} from '../types';
+import {
+  WaitingPauseInterval,
+  getWaitingPauseIntervals,
+  subtractPausedDurationMs,
+} from './waitingClock';
+import {
+  arePlayersExcludedFromSameCourt,
+  countExcludedPairsInGroup,
+  hasExcludedPairInGroup,
+  getExcludedPairsInGroup,
+  formatExcludedPairsMessage,
+} from './exclusionUtils';
 
 /**
  * 선수의 참가자 명단 최초 등록 시각(밀리초 타임스탬프) 반환
@@ -22,13 +46,16 @@ export function getPlayerRegistrationTime(player: Player): number {
 }
 
 /**
- * 선수가 대기한 시각(마지막 완료 경기 종료 시각, 휴식 해제 시각, 또는 참가 등록 시각)으로부터
- * 현재(now)까지 몇 분 동안 대기했는지 계산하여 분 단위(숫자)로 반환
+ * 선수가 대기한 시각(마지막 완료 경기 종료 시각, 휴식/레슨 해제 시각, 대기 재개 시각, 또는 참가 등록 시각)으로부터
+ * 현재(now)까지 몇 분 동안 대기했는지 계산하여 분 단위(숫자)로 반환합니다.
+ * - 브라우저/앱 종료 및 장시간 비활성 정지 구간(pauseIntervals)은 자동으로 차감하여
+ *   재실행 시 대기 시간이 비정상적으로 폭증하지 않도록 보정합니다.
  */
 export function getPlayerWaitingMinutes(
   player: Player,
   completedMatches: CourtMatch[] = [],
-  now: number = Date.now()
+  now: number = Date.now(),
+  pauseIntervals?: readonly WaitingPauseInterval[]
 ): number {
   let lastActiveTime = 0;
 
@@ -51,11 +78,21 @@ export function getPlayerWaitingMinutes(
     lastActiveTime = player.restEndedAt;
   }
 
+  if (player.waitingSince && player.waitingSince > lastActiveTime) {
+    lastActiveTime = player.waitingSince;
+  }
+
   if (lastActiveTime === 0) {
     lastActiveTime = player.registeredAt || player.createdAt || now;
   }
 
-  const diffMs = Math.max(0, now - lastActiveTime);
+  if (lastActiveTime >= now) {
+    return 0;
+  }
+
+  const effectivePauses =
+    pauseIntervals !== undefined ? pauseIntervals : getWaitingPauseIntervals();
+  const diffMs = subtractPausedDurationMs(lastActiveTime, now, effectivePauses);
   return Math.floor(diffMs / 60000);
 }
 
@@ -1146,9 +1183,12 @@ export function areDesignatedPartners(p1?: Player | null, p2?: Player | null): b
   );
 }
 
+const SAME_COURT_EXCLUSION_PENALTY = 100_000_000;
+
 /**
  * 4명(또는 후보 그룹) 내에 지정 파트너 쌍이 함께 포함되어 있는지 계산하여
- * 같은 코트 배정 보너스 점수(양수 값)를 반환합니다. (기존 대비 같은 코트 배정률 약 20% 이상 상향)
+ * 같은 코트 배정 보너스 점수(양수 값)를 반환합니다.
+ * 반대로 매칭 제외(서로 같은 코트 배정 금지) 쌍이 포함된 경우 절대 배제 페널티를 차감합니다.
  */
 export function getSameCourtPartnerBonus(players: Player[]): number {
   let pairCount = 0;
@@ -1159,7 +1199,427 @@ export function getSameCourtPartnerBonus(players: Player[]): number {
       }
     }
   }
-  return pairCount * 40000;
+  const excludedCount = countExcludedPairsInGroup(players);
+  return pairCount * 40000 - excludedCount * SAME_COURT_EXCLUSION_PENALTY;
+}
+
+/**
+ * 4명의 선수를 성비와 옵션에 맞게 남복/여복/혼복으로 팀 편성하여 CourtMatch 객체로 재구성
+ */
+function rebalanceFourPlayersIntoMatch(
+  four: Player[],
+  template: CourtMatch,
+  options: MatchOptions
+): CourtMatch {
+  const males = four.filter((p) => p.gender === 'M');
+  const females = four.filter((p) => p.gender === 'F');
+  let title = template.title || '경기';
+  let teamA: [Player, Player];
+  let teamB: [Player, Player];
+
+  if (males.length === 4) {
+    title = '남복';
+    const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  } else if (females.length === 4) {
+    title = '여복';
+    const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  } else if (males.length === 2 && females.length === 2) {
+    title = '혼복';
+    const bal = balanceMixedDoublesFour(males[0], males[1], females[0], females[1], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  } else if (males.length === 3 && females.length === 1) {
+    title = '혼복(3:1)';
+    const bal = balanceThreeAndOne(females[0], [males[0], males[1], males[2]], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  } else if (females.length === 3 && males.length === 1) {
+    title = '혼복(3:1)';
+    const bal = balanceThreeAndOne(males[0], [females[0], females[1], females[2]], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  } else {
+    title = '복식';
+    const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], options.avoidDuplicatePartners, options.mode);
+    teamA = bal.teamA;
+    teamB = bal.teamB;
+  }
+
+  return {
+    ...template,
+    title,
+    teamA: { ...template.teamA, player1Id: teamA[0].id, player2Id: teamA[1].id },
+    teamB: { ...template.teamB, player1Id: teamB[0].id, player2Id: teamB[1].id },
+  };
+}
+
+function isValidGenderCompositionForOptions(
+  four: Player[],
+  options: MatchOptions,
+  requiredType?: 'MD' | 'WD' | 'XD'
+): boolean {
+  if (four.length !== 4) return false;
+  const mCount = four.filter((p) => p.gender === 'M').length;
+  const fCount = four.filter((p) => p.gender === 'F').length;
+  if (requiredType === 'MD') return mCount === 4;
+  if (requiredType === 'WD') return fCount === 4;
+  if (requiredType === 'XD') {
+    if (mCount === 2 && fCount === 2) return true;
+    return options.mode === 'random' && mCount >= 1 && fCount >= 1;
+  }
+  const gp = getEffectiveGenderPriority(options);
+  if (gp === 'same_gender_first') return mCount === 4 || fCount === 4;
+  if (gp === 'mixed_first') return mCount === 2 && fCount === 2;
+  if (mCount === 4 || fCount === 4 || (mCount === 2 && fCount === 2)) return true;
+  return options.mode === 'random' && mCount >= 1 && fCount >= 1;
+}
+
+/**
+ * 우선순위 정렬된 후보 풀에서 매칭 제외 충돌이 전혀 없는(0쌍) 최적의 4인 조합 탐색
+ */
+function findConflictFreeFourFromPool(
+  pool: Player[],
+  options: MatchOptions,
+  requiredType?: 'MD' | 'WD' | 'XD',
+  lockedPlayers: Player[] = []
+): Player[] | null {
+  if (hasExcludedPairInGroup(lockedPlayers)) return null;
+  const lockedIds = new Set(lockedPlayers.map((p) => p.id));
+  const compatiblePool = pool.filter(
+    (p) =>
+      !lockedIds.has(p.id) &&
+      !lockedPlayers.some((lp) => arePlayersExcludedFromSameCourt(lp, p))
+  );
+  const needed = 4 - lockedPlayers.length;
+  if (needed <= 0) {
+    const four = lockedPlayers.slice(0, 4);
+    return isValidGenderCompositionForOptions(four, options, requiredType) ? four : null;
+  }
+  if (compatiblePool.length < needed) return null;
+
+  const scoreFour = (four: Player[], idxSum: number): number => {
+    const males = four.filter((p) => p.gender === 'M');
+    const females = four.filter((p) => p.gender === 'F');
+    let diff = 0;
+    let penalty = 0;
+    if (males.length === 2 && females.length === 2) {
+      const bal = balanceMixedDoublesFour(males[0], males[1], females[0], females[1], options.avoidDuplicatePartners, options.mode);
+      const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+      const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+      diff = Math.abs(sA - sB);
+      penalty =
+        getPairPenalty(bal.teamA[0], bal.teamA[1], options.avoidDuplicatePartners) +
+        getPairPenalty(bal.teamB[0], bal.teamB[1], options.avoidDuplicatePartners) +
+        getOpponentPenalty(bal.teamA, bal.teamB, options.avoidDuplicatePartners) +
+        getMatchOverlapPenalty(four, options.avoidDuplicatePartners);
+    } else {
+      const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], options.avoidDuplicatePartners, options.mode);
+      const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+      const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+      diff = Math.abs(sA - sB);
+      penalty =
+        getPairPenalty(bal.teamA[0], bal.teamA[1], options.avoidDuplicatePartners) +
+        getPairPenalty(bal.teamB[0], bal.teamB[1], options.avoidDuplicatePartners) +
+        getOpponentPenalty(bal.teamA, bal.teamB, options.avoidDuplicatePartners) +
+        getMatchOverlapPenalty(four, options.avoidDuplicatePartners);
+    }
+    const spreadPen = options.mode === 'skill_first' ? getSkillFirstTierPenalty(four) : 0;
+    return idxSum * 1500 + spreadPen + diff * 1000 + penalty - getSameCourtPartnerBonus(four);
+  };
+
+  // 상위 후보(최대 18명) 내 조합 정밀 탐색
+  const searchPool = compatiblePool.slice(0, Math.min(18, compatiblePool.length));
+  let bestFour: Player[] | null = null;
+  let bestScore = Infinity;
+
+  const dfs = (startIdx: number, chosen: Player[], idxSum: number) => {
+    if (chosen.length === needed) {
+      const four = [...lockedPlayers, ...chosen];
+      if (!isValidGenderCompositionForOptions(four, options, requiredType)) return;
+      const sc = scoreFour(four, idxSum);
+      if (sc < bestScore) {
+        bestScore = sc;
+        bestFour = four;
+      }
+      return;
+    }
+    for (let i = startIdx; i < searchPool.length; i++) {
+      const cand = searchPool[i];
+      if (chosen.some((c) => arePlayersExcludedFromSameCourt(c, cand))) continue;
+      chosen.push(cand);
+      dfs(i + 1, chosen, idxSum + i);
+      chosen.pop();
+    }
+  };
+  dfs(0, [], 0);
+  if (bestFour) return bestFour;
+
+  // 상위 18명 내에서 못 찾은 경우 전체 풀에서 탐욕(backtracking) 탐색
+  const fullDfs = (startIdx: number, chosen: Player[]): Player[] | null => {
+    if (chosen.length === needed) {
+      const four = [...lockedPlayers, ...chosen];
+      return isValidGenderCompositionForOptions(four, options, requiredType) ? four : null;
+    }
+    for (let i = startIdx; i < compatiblePool.length; i++) {
+      const cand = compatiblePool[i];
+      if (chosen.some((c) => arePlayersExcludedFromSameCourt(c, cand))) continue;
+      chosen.push(cand);
+      const found = fullDfs(i + 1, chosen);
+      if (found) return found;
+      chosen.pop();
+    }
+    return null;
+  };
+  return fullDfs(0, []);
+}
+
+/**
+ * 단일 경기에 매칭 제외 충돌이 발생한 경우, 후보 풀에서 충돌 없는 조합으로 자동 복구(없으면 null 반환)
+ */
+function enforceMatchExclusionOnSingleMatch(
+  match: CourtMatch,
+  candidatePool: Player[],
+  options: MatchOptions,
+  requiredType?: 'MD' | 'WD' | 'XD'
+): CourtMatch | null {
+  const playerMap = new Map<string, Player>();
+  candidatePool.forEach((p) => playerMap.set(p.id, p));
+  const ids = [match.teamA.player1Id, match.teamA.player2Id, match.teamB.player1Id, match.teamB.player2Id];
+  const four = ids.map((id) => playerMap.get(id)).filter((p): p is Player => Boolean(p));
+  if (four.length < 4 || !hasExcludedPairInGroup(four)) {
+    return match;
+  }
+
+  // 1단계: 기존 3명을 유지하고 충돌 선수 1명만 비충돌 후보로 교체 시도 (동성 우선 -> 허용 성별)
+  const inMatchIds = new Set(ids);
+  const outsidePool = candidatePool.filter((p) => !inMatchIds.has(p.id));
+  for (let dropIdx = 3; dropIdx >= 0; dropIdx--) {
+    const kept = four.filter((_, idx) => idx !== dropIdx);
+    if (hasExcludedPairInGroup(kept)) continue;
+    const dropped = four[dropIdx];
+    const sameGenderFirst = [
+      ...outsidePool.filter((c) => c.gender === dropped.gender),
+      ...outsidePool.filter((c) => c.gender !== dropped.gender),
+    ];
+    for (const replacement of sameGenderFirst) {
+      const nextFour = [...kept, replacement];
+      if (
+        !hasExcludedPairInGroup(nextFour) &&
+        isValidGenderCompositionForOptions(nextFour, options, requiredType)
+      ) {
+        return rebalanceFourPlayersIntoMatch(nextFour, match, options);
+      }
+    }
+  }
+
+  // 2단계: 전체 후보 풀에서 매칭 제외 충돌이 없는 4인 조합 재탐색
+  const repairedFour = findConflictFreeFourFromPool(candidatePool, options, requiredType);
+  if (!repairedFour) return null;
+  return rebalanceFourPlayersIntoMatch(repairedFour, match, options);
+}
+
+/**
+ * 여러 경기가 동시에 생성된 배치에서 매칭 제외 충돌이 있는 경기를
+ * 1) 다른 경기와 교차 스왑, 2) 미배정 후보 풀 교체, 3) 불가 시 해당 경기 제외 순으로 100% 해소
+ */
+function enforceMatchExclusionOnMatchBatch(
+  matches: CourtMatch[],
+  allCandidates: Player[],
+  options: MatchOptions
+): CourtMatch[] {
+  if (!matches || matches.length === 0) return matches;
+
+  const playerMap = new Map<string, Player>();
+  allCandidates.forEach((p) => playerMap.set(p.id, p));
+
+  const getMatchPlayers = (m: CourtMatch): Player[] =>
+    [m.teamA.player1Id, m.teamA.player2Id, m.teamB.player1Id, m.teamB.player2Id]
+      .map((id) => playerMap.get(id))
+      .filter((p): p is Player => Boolean(p));
+
+  const hasAnyConflict = matches.some((m) => hasExcludedPairInGroup(getMatchPlayers(m)));
+  if (!hasAnyConflict) return matches;
+
+  const working = matches.map((m) => ({
+    template: m,
+    players: getMatchPlayers(m),
+  }));
+
+  // Step A: 서로 다른 경기 간 선수 1:1 교차 스왑으로 충돌 해소 (성비/옵션 유지)
+  for (let pass = 0; pass < 12; pass++) {
+    let improved = false;
+    for (let i = 0; i < working.length; i++) {
+      const curConflicts = countExcludedPairsInGroup(working[i].players);
+      if (curConflicts === 0) continue;
+
+      let bestSwap: {
+        j: number;
+        pi: number;
+        pj: number;
+        gain: number;
+        sameGender: boolean;
+      } | null = null;
+
+      for (let j = 0; j < working.length; j++) {
+        if (i === j) continue;
+        const otherConflicts = countExcludedPairsInGroup(working[j].players);
+        for (let pi = 0; pi < working[i].players.length; pi++) {
+          const pI = working[i].players[pi];
+          for (let pj = 0; pj < working[j].players.length; pj++) {
+            const pJ = working[j].players[pj];
+            // 동일 선수가 한 경기에 중복 들어가는 것 방지
+            if (working[i].players.some((p) => p.id === pJ.id)) continue;
+            if (working[j].players.some((p) => p.id === pI.id)) continue;
+
+            const nextI = working[i].players.map((p, idx) => (idx === pi ? pJ : p));
+            const nextJ = working[j].players.map((p, idx) => (idx === pj ? pI : p));
+            if (
+              !isValidGenderCompositionForOptions(nextI, options) ||
+              !isValidGenderCompositionForOptions(nextJ, options)
+            ) {
+              continue;
+            }
+            const nextConflicts =
+              countExcludedPairsInGroup(nextI) + countExcludedPairsInGroup(nextJ);
+            const prevConflicts = curConflicts + otherConflicts;
+            const gain = prevConflicts - nextConflicts;
+            if (gain > 0) {
+              const sameGender = pI.gender === pJ.gender;
+              if (
+                !bestSwap ||
+                gain > bestSwap.gain ||
+                (gain === bestSwap.gain && sameGender && !bestSwap.sameGender)
+              ) {
+                bestSwap = { j, pi, pj, gain, sameGender };
+              }
+            }
+          }
+        }
+      }
+
+      if (bestSwap) {
+        const tmp = working[i].players[bestSwap.pi];
+        working[i].players[bestSwap.pi] = working[bestSwap.j].players[bestSwap.pj];
+        working[bestSwap.j].players[bestSwap.pj] = tmp;
+        improved = true;
+      }
+    }
+    if (!improved) break;
+  }
+
+  // Step A2: 1:1 스왑으로 해소되지 않은 경우 2:2 교차 스왑 시도 (예: 남복+여복 → 혼복+혼복으로 전환해 충돌 해소)
+  for (let pass = 0; pass < 8; pass++) {
+    let improved = false;
+    for (let i = 0; i < working.length; i++) {
+      const curConflicts = countExcludedPairsInGroup(working[i].players);
+      if (curConflicts === 0) continue;
+
+      let bestPairSwap: {
+        j: number;
+        iIdx: [number, number];
+        jIdx: [number, number];
+        gain: number;
+      } | null = null;
+
+      for (let j = 0; j < working.length; j++) {
+        if (i === j) continue;
+        const otherConflicts = countExcludedPairsInGroup(working[j].players);
+        const listI = working[i].players;
+        const listJ = working[j].players;
+        if (listI.length !== 4 || listJ.length !== 4) continue;
+
+        for (let a1 = 0; a1 < 4; a1++) {
+          for (let a2 = a1 + 1; a2 < 4; a2++) {
+            for (let b1 = 0; b1 < 4; b1++) {
+              for (let b2 = b1 + 1; b2 < 4; b2++) {
+                const nextI = listI.map((p, idx) =>
+                  idx === a1 ? listJ[b1] : idx === a2 ? listJ[b2] : p
+                );
+                const nextJ = listJ.map((p, idx) =>
+                  idx === b1 ? listI[a1] : idx === b2 ? listI[a2] : p
+                );
+
+                // 한 경기 내 동일 선수 중복 방지
+                if (new Set(nextI.map((p) => p.id)).size !== 4) continue;
+                if (new Set(nextJ.map((p) => p.id)).size !== 4) continue;
+
+                if (
+                  !isValidGenderCompositionForOptions(nextI, options) ||
+                  !isValidGenderCompositionForOptions(nextJ, options)
+                ) {
+                  continue;
+                }
+
+                const nextConflicts =
+                  countExcludedPairsInGroup(nextI) + countExcludedPairsInGroup(nextJ);
+                const gain = curConflicts + otherConflicts - nextConflicts;
+                if (gain > 0 && (!bestPairSwap || gain > bestPairSwap.gain)) {
+                  bestPairSwap = { j, iIdx: [a1, a2], jIdx: [b1, b2], gain };
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (bestPairSwap) {
+        const { j, iIdx, jIdx } = bestPairSwap;
+        const tmp1 = working[i].players[iIdx[0]];
+        const tmp2 = working[i].players[iIdx[1]];
+        working[i].players[iIdx[0]] = working[j].players[jIdx[0]];
+        working[i].players[iIdx[1]] = working[j].players[jIdx[1]];
+        working[j].players[jIdx[0]] = tmp1;
+        working[j].players[jIdx[1]] = tmp2;
+        improved = true;
+      }
+    }
+    if (!improved) break;
+  }
+
+  // Step B: 여전히 충돌이 남은 경기는 미배정 후보 풀(대기열 배치인 경우 전체 풀 포함)에서 교체/재구성 시도
+  const isSimultaneousCourts = matches.some((m) => m.courtNumber > 0);
+  const usedIds = new Set<string>();
+  working.forEach((w) => {
+    if (!hasExcludedPairInGroup(w.players)) {
+      w.players.forEach((p) => usedIds.add(p.id));
+    }
+  });
+
+  const finalMatches: CourtMatch[] = [];
+  for (const w of working) {
+    if (!hasExcludedPairInGroup(w.players)) {
+      finalMatches.push(rebalanceFourPlayersIntoMatch(w.players, w.template, options));
+      continue;
+    }
+
+    const unusedPool = allCandidates.filter((p) => !usedIds.has(p.id));
+    const repairPool = isSimultaneousCourts
+      ? unusedPool
+      : unusedPool.length >= 4
+      ? unusedPool
+      : allCandidates;
+
+    if (repairPool.length >= 4) {
+      const repairedFromPool = enforceMatchExclusionOnSingleMatch(
+        rebalanceFourPlayersIntoMatch(w.players, w.template, options),
+        repairPool,
+        options
+      );
+      if (repairedFromPool) {
+        const repairedPlayers = getMatchPlayers(repairedFromPool);
+        if (repairedPlayers.length === 4 && !hasExcludedPairInGroup(repairedPlayers)) {
+          repairedPlayers.forEach((p) => usedIds.add(p.id));
+          finalMatches.push(repairedFromPool);
+        }
+      }
+    }
+  }
+
+  return finalMatches;
 }
 
 /**
@@ -1171,6 +1631,7 @@ export function getPairPenalty(
   p2: Player,
   avoidDuplicatePartners: boolean
 ): number {
+  if (!p1 || !p2 || p1.id === p2.id) return 0;
   // 클럽 파트너로 지정된 경우: 같은 팀 및 같은 코트 우선 배정을 위해 강력한 보너스 부여 (기존 -50000에서 30% 상향된 -65000)
   if (areDesignatedPartners(p1, p2)) {
     return -65000;
@@ -1722,6 +2183,45 @@ export function isSameTierFour(players: Player[]): boolean {
   return players.length === 4 && players.every((p) => p.tier === players[0].tier);
 }
 
+const ADJACENT_TIER_PAIRS: [Tier, Tier][] = [
+  ['S', 'A'],
+  ['A', 'B'],
+  ['B', 'C'],
+  ['C', 'D'],
+  ['D', 'Beginner'],
+];
+
+/**
+ * 4명의 급수 편차(최고 급수 점수 - 최저 급수 점수)를 반환합니다.
+ * - 0: 동일 급수 (예: A-A-A-A)
+ * - 1: 인접 ±1 급수 (예: A+B, B+C, D+초심)
+ * - 2 이상: 2급수 이상 차이
+ */
+export function getFourTierSpread(players: Player[]): number {
+  if (players.length === 0) return 0;
+  let minScore = Infinity;
+  let maxScore = -Infinity;
+  for (const p of players) {
+    const s = TIER_SCORES[p.tier] || 1;
+    if (s < minScore) minScore = s;
+    if (s > maxScore) maxScore = s;
+  }
+  return Math.max(0, maxScore - minScore);
+}
+
+/**
+ * 실력 우선(skill_first) 모드 전용 급수 편차 페널티:
+ * 1순위: 같은 급수(spread === 0) -> 페널티 0
+ * 2순위: 같은 급수 부족 시 ±1급수(spread === 1) -> 소폭 페널티
+ * 3순위: ±1급수 구성도 불가능할 때 최소 급수 차이 폴백 -> 큰 페널티
+ */
+export function getSkillFirstTierPenalty(players: Player[]): number {
+  const spread = getFourTierSpread(players);
+  if (spread === 0) return 0;
+  if (spread === 1) return 90000;
+  return 340000 + (spread - 2) * 180000;
+}
+
 export function recordFormedMatchTierPattern(players: Player[]): void {
   if (players.length !== 4) return;
   if (isSameTierFour(players)) {
@@ -1883,7 +2383,10 @@ export function findFairSameTierSameGender(
     avoidConsecutiveRests
   );
 
-  const windowPool = candidates.slice(0, Math.min(14, candidates.length));
+  const windowPool =
+    mode === 'skill_first'
+      ? candidates
+      : candidates.slice(0, Math.min(14, candidates.length));
   const validGroups: {
     tier: Tier;
     chosen: Player[];
@@ -2016,8 +2519,10 @@ export function findFairSameTierMixedGender(
     avoidConsecutiveRests
   );
 
-  const windowM = males.slice(0, Math.min(12, males.length));
-  const windowF = females.slice(0, Math.min(12, females.length));
+  const windowM =
+    mode === 'skill_first' ? males : males.slice(0, Math.min(12, males.length));
+  const windowF =
+    mode === 'skill_first' ? females : females.slice(0, Math.min(12, females.length));
 
   const validGroups: {
     tier: Tier;
@@ -2130,18 +2635,41 @@ export function selectRandomFourSameGender(
   );
 
   const drawFourFromPool = (): Player[] => {
+    let picked: Player[];
     if (avoidConsecutiveRests && pool.length > 4) {
-      const cutoffRest = pool[3]?.consecutiveRestRounds || 0;
+      // pool은 유효 배정수/파트너 클러스터링 순으로 정렬되어 있어 consecutiveRestRounds 내림차순이 보장되지 않음.
+      // 휴식 라운드 내림차순 사본에서 4번째 기준값(cutoffRest)을 산출해야 항상 4명 이상 확보 가능.
+      const restSorted = [...pool].sort(
+        (a, b) => (b.consecutiveRestRounds || 0) - (a.consecutiveRestRounds || 0)
+      );
+      const cutoffRest = restSorted[3]?.consecutiveRestRounds || 0;
       const locked = pool.filter((p) => (p.consecutiveRestRounds || 0) > cutoffRest).slice(0, 4);
       const lockedIds = new Set(locked.map((p) => p.id));
       const boundaryPool = pool.filter(
-        (p) => !lockedIds.has(p.id) && (p.consecutiveRestRounds || 0) >= cutoffRest
+        (p) => !lockedIds.has(p.id) && (p.consecutiveRestRounds || 0) === cutoffRest
       );
       const shuffledBoundary = clusterPartners(shuffleArray(boundaryPool));
-      return [...locked, ...shuffledBoundary.slice(0, 4 - locked.length)];
+      picked = [...locked, ...shuffledBoundary.slice(0, Math.max(0, 4 - locked.length))];
+    } else {
+      const shuffled = shuffleArray(pool);
+      picked = clusterPartners(shuffled).slice(0, 4);
     }
-    const shuffled = shuffleArray(pool);
-    return clusterPartners(shuffled).slice(0, 4);
+
+    // 어떤 예외적 풀 구성에서도 반드시 중복 없는 유효 선수 4명을 채워 undefined 슬롯 발생 원천 차단
+    const result: Player[] = [];
+    const seen = new Set<string>();
+    const appendUnique = (source: Player[]) => {
+      for (const p of source) {
+        if (result.length >= 4) break;
+        if (!p || !p.id || seen.has(p.id)) continue;
+        seen.add(p.id);
+        result.push(p);
+      }
+    };
+    appendUnique(picked);
+    if (result.length < 4) appendUnique(pool);
+    if (result.length < 4) appendUnique(candidates);
+    return result;
   };
 
   const evaluateDrawDupCost = (draw: Player[]) => {
@@ -2223,38 +2751,64 @@ export function selectRandomFourMixedGender(
     avoidConsecutiveRests ?? false
   );
 
-  const drawTwoGender = (genderPool: Player[]): Player[] => {
+  const drawTwoGender = (genderPool: Player[], fallbackSource: Player[]): Player[] => {
+    let picked: Player[];
     if (avoidConsecutiveRests && genderPool.length > 2) {
-      const cutoffRest = genderPool[1]?.consecutiveRestRounds || 0;
+      // genderPool은 휴식 라운드 내림차순이 아닐 수 있으므로 내림차순 사본에서 2번째 기준값(cutoffRest) 산출
+      const restSorted = [...genderPool].sort(
+        (a, b) => (b.consecutiveRestRounds || 0) - (a.consecutiveRestRounds || 0)
+      );
+      const cutoffRest = restSorted[1]?.consecutiveRestRounds || 0;
       const locked = genderPool
         .filter((p) => (p.consecutiveRestRounds || 0) > cutoffRest)
         .slice(0, 2);
       const lockedIds = new Set(locked.map((p) => p.id));
       const boundaryPool = genderPool.filter(
-        (p) => !lockedIds.has(p.id) && (p.consecutiveRestRounds || 0) >= cutoffRest
+        (p) => !lockedIds.has(p.id) && (p.consecutiveRestRounds || 0) === cutoffRest
       );
-      return [...locked, ...shuffleArray(boundaryPool).slice(0, 2 - locked.length)];
+      picked = [...locked, ...shuffleArray(boundaryPool).slice(0, Math.max(0, 2 - locked.length))];
+    } else {
+      picked = shuffleArray(genderPool).slice(0, 2);
     }
-    return shuffleArray(genderPool).slice(0, 2);
+
+    // 반드시 중복 없는 유효 선수 2명을 보장하여 undefined 슬롯 발생 원천 차단
+    const result: Player[] = [];
+    const seen = new Set<string>();
+    const appendUnique = (source: Player[]) => {
+      for (const p of source) {
+        if (result.length >= 2) break;
+        if (!p || !p.id || seen.has(p.id)) continue;
+        seen.add(p.id);
+        result.push(p);
+      }
+    };
+    appendUnique(picked);
+    if (result.length < 2) appendUnique(genderPool);
+    if (result.length < 2) appendUnique(fallbackSource);
+    return result;
   };
 
   const drawMixedFour = (): { topM: Player[]; topF: Player[] } => {
-    let mPick = drawTwoGender(fairPoolM);
-    let fPick = drawTwoGender(fairPoolF);
+    let mPick = drawTwoGender(fairPoolM, males);
+    let fPick = drawTwoGender(fairPoolF, females);
 
     const mixedMale = fairPoolM.find((m) => fairPoolF.some((f) => areDesignatedPartners(m, f)));
     if (mixedMale) {
       const mixedFemale = fairPoolF.find((f) => areDesignatedPartners(mixedMale, f));
       if (mixedFemale) {
-        const otherM = drawTwoGender(fairPoolM.filter((m) => m.id !== mixedMale.id));
+        const remainingFairM = fairPoolM.filter((m) => m.id !== mixedMale.id);
+        const remainingAllM = males.filter((m) => m.id !== mixedMale.id);
+        const otherM = drawTwoGender(remainingFairM, remainingAllM);
         mPick = [mixedMale, ...otherM.slice(0, 1)];
         if (mPick.length < 2) {
-          mPick = [mixedMale, ...males.filter((m) => m.id !== mixedMale.id).slice(0, 1)];
+          mPick = [mixedMale, ...remainingAllM.slice(0, 1)];
         }
-        const otherF = drawTwoGender(fairPoolF.filter((f) => f.id !== mixedFemale.id));
+        const remainingFairF = fairPoolF.filter((f) => f.id !== mixedFemale.id);
+        const remainingAllF = females.filter((f) => f.id !== mixedFemale.id);
+        const otherF = drawTwoGender(remainingFairF, remainingAllF);
         fPick = [mixedFemale, ...otherF.slice(0, 1)];
         if (fPick.length < 2) {
-          fPick = [mixedFemale, ...females.filter((f) => f.id !== mixedFemale.id).slice(0, 1)];
+          fPick = [mixedFemale, ...remainingAllF.slice(0, 1)];
         }
       }
     }
@@ -2302,6 +2856,122 @@ export function selectRandomFourMixedGender(
 
   const chosen = [...topM, ...topF];
   return { chosen, teamA: bestEval.bal.teamA, teamB: bestEval.bal.teamB };
+}
+
+/**
+ * 완전 랜덤(random) 모드에서 성비 불균형(3:1) 경기 편성 시
+ * 공정 배정 풀(selectFairRandomPool)과 휴식자 우선출전(avoidConsecutiveRests),
+ * 이전 배정 경기 중복 방지(avoidDuplicatePartners)를 모두 반영해 3+1명을 무작위 선발합니다.
+ */
+export function selectRandomThreeAndOne(
+  trioCandidates: Player[],
+  soloCandidates: Player[],
+  avoidDuplicatePartners: boolean,
+  effAssignedMap?: Record<string, number>,
+  rawAssignedMap?: Record<string, number>,
+  allActivePlayers?: Player[],
+  avoidConsecutiveRests?: boolean
+): { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] } {
+  const combined = [...trioCandidates, ...soloCandidates];
+  const rosterForCheck =
+    allActivePlayers && allActivePlayers.length > 0 ? allActivePlayers : combined;
+  const localRawMap: Record<string, number> = rawAssignedMap || {};
+  if (!rawAssignedMap) {
+    rosterForCheck.forEach((p) => {
+      localRawMap[p.id] = p.gamesPlayed || 0;
+    });
+  }
+  const localEffMap =
+    effAssignedMap ||
+    computeEffectiveAssignedMap(combined, localRawMap, new Set(), rosterForCheck);
+
+  const fairTrioPool = selectFairRandomPool(
+    trioCandidates,
+    3,
+    localEffMap,
+    localRawMap,
+    avoidConsecutiveRests ?? false
+  );
+  const fairSoloPool = selectFairRandomPool(
+    soloCandidates,
+    1,
+    localEffMap,
+    localRawMap,
+    avoidConsecutiveRests ?? false
+  );
+
+  const drawN = (pool: Player[], fallback: Player[], count: number): Player[] => {
+    let picked: Player[];
+    if (avoidConsecutiveRests && pool.length > count) {
+      const restSorted = [...pool].sort(
+        (a, b) => (b.consecutiveRestRounds || 0) - (a.consecutiveRestRounds || 0)
+      );
+      const cutoffRest = restSorted[count - 1]?.consecutiveRestRounds || 0;
+      const locked = pool
+        .filter((p) => (p.consecutiveRestRounds || 0) > cutoffRest)
+        .slice(0, count);
+      const lockedIds = new Set(locked.map((p) => p.id));
+      const boundary = pool.filter(
+        (p) => !lockedIds.has(p.id) && (p.consecutiveRestRounds || 0) === cutoffRest
+      );
+      picked = [...locked, ...shuffleArray(boundary).slice(0, Math.max(0, count - locked.length))];
+    } else {
+      picked = shuffleArray(pool).slice(0, count);
+    }
+
+    const result: Player[] = [];
+    const seen = new Set<string>();
+    const appendUnique = (src: Player[]) => {
+      for (const p of src) {
+        if (result.length >= count) break;
+        if (!p || !p.id || seen.has(p.id)) continue;
+        seen.add(p.id);
+        result.push(p);
+      }
+    };
+    appendUnique(picked);
+    if (result.length < count) appendUnique(pool);
+    if (result.length < count) appendUnique(fallback);
+    return result;
+  };
+
+  const drawOne = () => {
+    const trio = drawN(fairTrioPool, trioCandidates, 3);
+    const solo = drawN(fairSoloPool, soloCandidates, 1)[0];
+    return { trio: [trio[0], trio[1], trio[2]] as [Player, Player, Player], solo };
+  };
+
+  const evalDraw = (solo: Player, trio: [Player, Player, Player]) => {
+    const draw = [solo, ...trio];
+    const bal = balanceThreeAndOne(solo, trio, avoidDuplicatePartners, 'random');
+    const dupCost = avoidDuplicatePartners
+      ? getMatchOverlapPenalty(draw, true) +
+        getPairPenalty(bal.teamA[0], bal.teamA[1], true) +
+        getPairPenalty(bal.teamB[0], bal.teamB[1], true) +
+        getOpponentPenalty(bal.teamA, bal.teamB, true) -
+        getSameCourtPartnerBonus(draw)
+      : -getSameCourtPartnerBonus(draw);
+    return { draw, bal, dupCost };
+  };
+
+  let best = (() => {
+    const d = drawOne();
+    return evalDraw(d.solo, d.trio);
+  })();
+
+  if (avoidDuplicatePartners && (fairTrioPool.length > 3 || fairSoloPool.length > 1)) {
+    const trials = Math.min(20, (fairTrioPool.length + fairSoloPool.length) * 3);
+    for (let t = 0; t < trials; t++) {
+      if (best.dupCost <= 0) break;
+      const d = drawOne();
+      const cur = evalDraw(d.solo, d.trio);
+      if (cur.dupCost < best.dupCost) {
+        best = cur;
+      }
+    }
+  }
+
+  return { chosen: best.draw, teamA: best.bal.teamA, teamB: best.bal.teamB };
 }
 
 /**
@@ -2751,6 +3421,448 @@ export function selectBalancedMixedCandidates(
   };
 }
 
+/**
+ * 실력 우선(skill_first) 모드 전용 동성 4명(남복/여복) 선발 함수.
+ * 1순위: 같은 급수 4명(spread === 0)
+ * 2순위: 같은 급수 인원이 부족할 시 한 급수 위/아래(±1급수, spread === 1) 조합
+ * 3순위: ±1급수 조합도 불가능할 시 급수 편차가 최소인 공정 조합 폴백
+ */
+export function selectSkillFirstFourCandidates(
+  candidates: Player[],
+  avoidDuplicatePartners: boolean,
+  effAssignedMap?: Record<string, number>,
+  rawAssignedMap?: Record<string, number>,
+  allActivePlayers?: Player[],
+  avoidConsecutiveRests?: boolean
+): { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] } {
+  if (candidates.length <= 4) {
+    const p = candidates.slice(0, 4);
+    const balanced = balanceDoublesFour(p[0], p[1], p[2], p[3], avoidDuplicatePartners, 'skill_first');
+    return { chosen: p, teamA: balanced.teamA, teamB: balanced.teamB };
+  }
+
+  const rosterForCheck = allActivePlayers && allActivePlayers.length > 0 ? allActivePlayers : candidates;
+  const earliestTime = getEarliestRegistrationTime(rosterForCheck);
+  const localRawMap: Record<string, number> = rawAssignedMap || {};
+  if (!rawAssignedMap) {
+    rosterForCheck.forEach((p) => {
+      localRawMap[p.id] = p.gamesPlayed || 0;
+    });
+  }
+  const localEffMap =
+    effAssignedMap || computeEffectiveAssignedMap(candidates, localRawMap, new Set(), rosterForCheck);
+
+  const indexMap = new Map<string, number>();
+  candidates.forEach((p, idx) => indexMap.set(p.id, idx));
+
+  const nonSCands = candidates.filter((p) => p.tier !== 'S');
+  const baseSlotEffs = [0, 1, 2, 3].map((idx) => localEffMap[candidates[idx]?.id] ?? 0);
+  const baseSlotEffsNonS = [0, 1, 2, 3].map(
+    (idx) => localEffMap[(nonSCands[idx] || candidates[idx])?.id] ?? 0
+  );
+  const requiredRested = inferRequiredRestedCount(
+    candidates.slice(0, 4),
+    candidates,
+    localEffMap,
+    avoidConsecutiveRests
+  );
+  const topRestSum = avoidConsecutiveRests
+    ? candidates.slice(0, 4).reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0)
+    : 0;
+  const mustInclude = candidates[0];
+
+  const seenKeys = new Set<string>();
+  let bestFour = candidates.slice(0, 4);
+  let bestBalanced = balanceDoublesFour(
+    bestFour[0],
+    bestFour[1],
+    bestFour[2],
+    bestFour[3],
+    avoidDuplicatePartners,
+    'skill_first'
+  );
+  let bestScore = Infinity;
+
+  const evalAndRecord = (four: Player[]) => {
+    const key = four
+      .map((p) => p.id)
+      .sort()
+      .join('|');
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
+    const bal = balanceDoublesFour(
+      four[0],
+      four[1],
+      four[2],
+      four[3],
+      avoidDuplicatePartners,
+      'skill_first'
+    );
+    const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+    const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+    const diff = Math.abs(sA - sB);
+
+    const spreadPenalty = getSkillFirstTierPenalty(four);
+    const pairPenalty =
+      getPairPenalty(bal.teamA[0], bal.teamA[1], avoidDuplicatePartners) +
+      getPairPenalty(bal.teamB[0], bal.teamB[1], avoidDuplicatePartners) +
+      getOpponentPenalty(bal.teamA, bal.teamB, avoidDuplicatePartners) +
+      getMatchOverlapPenalty(four, avoidDuplicatePartners) -
+      getSameCourtPartnerBonus(four);
+
+    const sortedFourByEff = [...four].sort(
+      (a, b) => (localEffMap[a.id] ?? 0) - (localEffMap[b.id] ?? 0)
+    );
+    let effExcess = 0;
+    for (let idx = 0; idx < 4; idx++) {
+      const pEff = localEffMap[sortedFourByEff[idx].id] ?? 0;
+      const baseEff =
+        sortedFourByEff[idx].tier === 'S'
+          ? (baseSlotEffs[idx] ?? 0)
+          : (baseSlotEffsNonS[idx] ?? 0);
+      if (pEff - baseEff > 0.05) {
+        effExcess += pEff - baseEff;
+      }
+    }
+    const effPenalty = effExcess * 400000;
+
+    const restedInFour = four.filter((p) => (p.consecutiveRestRounds || 0) > 0).length;
+    const fourRestSum = four.reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0);
+    const restDeficitPenalty = avoidConsecutiveRests
+      ? Math.max(0, requiredRested - restedInFour) * 300000 +
+        Math.max(0, topRestSum - fourRestSum) * 150000
+      : 0;
+
+    const lateEqualPenalty = getLatePlayerEqualizationPenalty(
+      four,
+      rosterForCheck,
+      localRawMap,
+      earliestTime
+    );
+
+    const rankSum = four.reduce((sum, p) => sum + (indexMap.get(p.id) ?? 0), 0);
+    const hasMust = four.some((p) => p.id === mustInclude.id);
+    const mustPenalty = hasMust ? 0 : avoidConsecutiveRests ? 4000 : 0;
+
+    const totalScore =
+      spreadPenalty +
+      diff * 1500 +
+      rankSum * 30 +
+      mustPenalty +
+      pairPenalty +
+      effPenalty +
+      restDeficitPenalty +
+      lateEqualPenalty;
+
+    if (totalScore < bestScore) {
+      bestScore = totalScore;
+      bestFour = four;
+      bestBalanced = bal;
+    }
+  };
+
+  // Bucket 1: 동일 급수 4명 (spread === 0)
+  for (const tier of TARGET_SAME_TIERS) {
+    const tierPool = candidates.filter((p) => p.tier === tier).slice(0, 7);
+    if (tierPool.length < 4) continue;
+    for (let i = 0; i < tierPool.length - 3; i++) {
+      for (let j = i + 1; j < tierPool.length - 2; j++) {
+        for (let k = j + 1; k < tierPool.length - 1; k++) {
+          for (let l = k + 1; l < tierPool.length; l++) {
+            evalAndRecord([tierPool[i], tierPool[j], tierPool[k], tierPool[l]]);
+          }
+        }
+      }
+    }
+  }
+
+  // Bucket 2: 인접 ±1 급수 조합 (spread === 1: S+A, A+B, B+C, C+D, D+초심)
+  for (const [t1, t2] of ADJACENT_TIER_PAIRS) {
+    const adjPool = candidates.filter((p) => p.tier === t1 || p.tier === t2).slice(0, 8);
+    if (adjPool.length < 4) continue;
+    for (let i = 0; i < adjPool.length - 3; i++) {
+      for (let j = i + 1; j < adjPool.length - 2; j++) {
+        for (let k = j + 1; k < adjPool.length - 1; k++) {
+          for (let l = k + 1; l < adjPool.length; l++) {
+            evalAndRecord([adjPool[i], adjPool[j], adjPool[k], adjPool[l]]);
+          }
+        }
+      }
+    }
+  }
+
+  // Bucket 3: 일반 폴백 (동일/±1급수 조합이 불가능한 경우 최소 급수 편차 조합 선택)
+  const prioritized = prioritizePartnersForSelection(candidates, Math.min(6, candidates.length));
+  const fallbackPool = [
+    mustInclude,
+    ...prioritized.filter((p) => p.id !== mustInclude.id),
+  ].slice(0, Math.min(10, candidates.length));
+  for (let i = 0; i < fallbackPool.length - 3; i++) {
+    for (let j = i + 1; j < fallbackPool.length - 2; j++) {
+      for (let k = j + 1; k < fallbackPool.length - 1; k++) {
+        for (let l = k + 1; l < fallbackPool.length; l++) {
+          evalAndRecord([fallbackPool[i], fallbackPool[j], fallbackPool[k], fallbackPool[l]]);
+        }
+      }
+    }
+  }
+
+  return { chosen: bestFour, teamA: bestBalanced.teamA, teamB: bestBalanced.teamB };
+}
+
+/**
+ * 실력 우선(skill_first) 모드 전용 혼복 4명(2M + 2F) 선발 함수.
+ * 1순위: 같은 급수 4명(spread === 0)
+ * 2순위: 같은 급수 부족 시 한 급수 위/아래(±1급수, spread === 1) 조합
+ * 3순위: ±1급수 조합도 불가능할 시 최소 급수 편차 폴백
+ */
+export function selectSkillFirstMixedCandidates(
+  males: Player[],
+  females: Player[],
+  avoidDuplicatePartners: boolean,
+  effAssignedMap?: Record<string, number>,
+  rawAssignedMap?: Record<string, number>,
+  allActivePlayers?: Player[],
+  avoidConsecutiveRests?: boolean
+): { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] } {
+  if (males.length < 2 || females.length < 2) {
+    const chosen = [...males.slice(0, 2), ...females.slice(0, 2)];
+    const p = chosen;
+    return {
+      chosen,
+      teamA: [p[0], p[1] || p[0]],
+      teamB: [p[2] || p[0], p[3] || p[1] || p[0]],
+    };
+  }
+
+  if (males.length <= 2 && females.length <= 2) {
+    const balanced = balanceMixedDoublesFour(
+      males[0],
+      males[1],
+      females[0],
+      females[1],
+      avoidDuplicatePartners,
+      'skill_first'
+    );
+    return {
+      chosen: [males[0], males[1], females[0], females[1]],
+      teamA: balanced.teamA,
+      teamB: balanced.teamB,
+    };
+  }
+
+  const combinedCandidates = [...males, ...females];
+  const rosterForCheck =
+    allActivePlayers && allActivePlayers.length > 0 ? allActivePlayers : combinedCandidates;
+  const earliestTime = getEarliestRegistrationTime(rosterForCheck);
+  const localRawMap: Record<string, number> = rawAssignedMap || {};
+  if (!rawAssignedMap) {
+    rosterForCheck.forEach((p) => {
+      localRawMap[p.id] = p.gamesPlayed || 0;
+    });
+  }
+  const localEffMap =
+    effAssignedMap ||
+    computeEffectiveAssignedMap(combinedCandidates, localRawMap, new Set(), rosterForCheck);
+
+  const mIndexMap = new Map<string, number>();
+  males.forEach((p, idx) => mIndexMap.set(p.id, idx));
+  const fIndexMap = new Map<string, number>();
+  females.forEach((p, idx) => fIndexMap.set(p.id, idx));
+
+  const nonSMales = males.filter((p) => p.tier !== 'S');
+  const nonSFemales = females.filter((p) => p.tier !== 'S');
+
+  const baseEffM0 = localEffMap[males[0]?.id] ?? 0;
+  const baseEffM1 = localEffMap[males[1]?.id] ?? 0;
+  const baseEffF0 = localEffMap[females[0]?.id] ?? 0;
+  const baseEffF1 = localEffMap[females[1]?.id] ?? 0;
+
+  const baseEffM0NonS = localEffMap[(nonSMales[0] || males[0])?.id] ?? 0;
+  const baseEffM1NonS = localEffMap[(nonSMales[1] || males[1])?.id] ?? 0;
+  const baseEffF0NonS = localEffMap[(nonSFemales[0] || females[0])?.id] ?? 0;
+  const baseEffF1NonS = localEffMap[(nonSFemales[1] || females[1])?.id] ?? 0;
+
+  const requiredRestedM = inferRequiredRestedCount(
+    males.slice(0, 2),
+    males,
+    localEffMap,
+    avoidConsecutiveRests
+  );
+  const requiredRestedF = inferRequiredRestedCount(
+    females.slice(0, 2),
+    females,
+    localEffMap,
+    avoidConsecutiveRests
+  );
+  const topRestSumM = avoidConsecutiveRests
+    ? males.slice(0, 2).reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0)
+    : 0;
+  const topRestSumF = avoidConsecutiveRests
+    ? females.slice(0, 2).reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0)
+    : 0;
+
+  const mustM = males[0];
+  const mustF = females[0];
+
+  const seenKeys = new Set<string>();
+  let bestM: [Player, Player] = [males[0], males[1]];
+  let bestF: [Player, Player] = [females[0], females[1]];
+  let bestBalanced = balanceMixedDoublesFour(
+    bestM[0],
+    bestM[1],
+    bestF[0],
+    bestF[1],
+    avoidDuplicatePartners,
+    'skill_first'
+  );
+  let bestScore = Infinity;
+
+  const evalMixedAndRecord = (m0: Player, m1: Player, f0: Player, f1: Player) => {
+    const four = [m0, m1, f0, f1];
+    const key = four
+      .map((p) => p.id)
+      .sort()
+      .join('|');
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
+    const bal = balanceMixedDoublesFour(m0, m1, f0, f1, avoidDuplicatePartners, 'skill_first');
+    const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+    const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+    const diff = Math.abs(sA - sB);
+
+    const spreadPenalty = getSkillFirstTierPenalty(four);
+    const pairPenalty =
+      getPairPenalty(bal.teamA[0], bal.teamA[1], avoidDuplicatePartners) +
+      getPairPenalty(bal.teamB[0], bal.teamB[1], avoidDuplicatePartners) +
+      getOpponentPenalty(bal.teamA, bal.teamB, avoidDuplicatePartners) +
+      getMatchOverlapPenalty(four, avoidDuplicatePartners) -
+      getSameCourtPartnerBonus(four);
+
+    const sortedM = [m0, m1].sort((a, b) => (localEffMap[a.id] ?? 0) - (localEffMap[b.id] ?? 0));
+    const sortedF = [f0, f1].sort((a, b) => (localEffMap[a.id] ?? 0) - (localEffMap[b.id] ?? 0));
+
+    const refM0 = sortedM[0].tier === 'S' ? baseEffM0 : baseEffM0NonS;
+    const refM1 = sortedM[1].tier === 'S' ? baseEffM1 : baseEffM1NonS;
+    const refF0 = sortedF[0].tier === 'S' ? baseEffF0 : baseEffF0NonS;
+    const refF1 = sortedF[1].tier === 'S' ? baseEffF1 : baseEffF1NonS;
+
+    const exM0 = Math.max(0, (localEffMap[sortedM[0].id] ?? 0) - refM0);
+    const exM1 = Math.max(0, (localEffMap[sortedM[1].id] ?? 0) - refM1);
+    const exF0 = Math.max(0, (localEffMap[sortedF[0].id] ?? 0) - refF0);
+    const exF1 = Math.max(0, (localEffMap[sortedF[1].id] ?? 0) - refF1);
+    const totalExcess =
+      (exM0 > 0.05 ? exM0 : 0) +
+      (exM1 > 0.05 ? exM1 : 0) +
+      (exF0 > 0.05 ? exF0 : 0) +
+      (exF1 > 0.05 ? exF1 : 0);
+    const effPenalty = totalExcess * 400000;
+
+    const restedM = [m0, m1].filter((p) => (p.consecutiveRestRounds || 0) > 0).length;
+    const restedF = [f0, f1].filter((p) => (p.consecutiveRestRounds || 0) > 0).length;
+    const restSumM = (m0.consecutiveRestRounds || 0) + (m1.consecutiveRestRounds || 0);
+    const restSumF = (f0.consecutiveRestRounds || 0) + (f1.consecutiveRestRounds || 0);
+    const restDeficitPenalty = avoidConsecutiveRests
+      ? (Math.max(0, requiredRestedM - restedM) + Math.max(0, requiredRestedF - restedF)) * 300000 +
+        (Math.max(0, topRestSumM - restSumM) + Math.max(0, topRestSumF - restSumF)) * 150000
+      : 0;
+
+    const lateEqualPenalty = getLatePlayerEqualizationPenalty(
+      four,
+      rosterForCheck,
+      localRawMap,
+      earliestTime
+    );
+
+    const rankSum =
+      (mIndexMap.get(m0.id) ?? 0) +
+      (mIndexMap.get(m1.id) ?? 0) +
+      (fIndexMap.get(f0.id) ?? 0) +
+      (fIndexMap.get(f1.id) ?? 0);
+    const hasMustM = m0.id === mustM.id || m1.id === mustM.id;
+    const hasMustF = f0.id === mustF.id || f1.id === mustF.id;
+    const mustPenalty =
+      (hasMustM || !avoidConsecutiveRests ? 0 : 3500) +
+      (hasMustF || !avoidConsecutiveRests ? 0 : 3500);
+
+    const totalScore =
+      spreadPenalty +
+      diff * 1500 +
+      rankSum * 30 +
+      mustPenalty +
+      pairPenalty +
+      effPenalty +
+      restDeficitPenalty +
+      lateEqualPenalty;
+
+    if (totalScore < bestScore) {
+      bestScore = totalScore;
+      bestM = [m0, m1];
+      bestF = [f0, f1];
+      bestBalanced = bal;
+    }
+  };
+
+  // Bucket 1: 동일 급수 혼복 (2M + 2F, spread === 0)
+  for (const tier of TARGET_SAME_TIERS) {
+    const tierM = males.filter((p) => p.tier === tier).slice(0, 6);
+    const tierF = females.filter((p) => p.tier === tier).slice(0, 6);
+    if (tierM.length < 2 || tierF.length < 2) continue;
+    for (let mi = 0; mi < tierM.length - 1; mi++) {
+      for (let mj = mi + 1; mj < tierM.length; mj++) {
+        for (let fi = 0; fi < tierF.length - 1; fi++) {
+          for (let fj = fi + 1; fj < tierF.length; fj++) {
+            evalMixedAndRecord(tierM[mi], tierM[mj], tierF[fi], tierF[fj]);
+          }
+        }
+      }
+    }
+  }
+
+  // Bucket 2: 인접 ±1 급수 혼복 (2M + 2F, spread === 1)
+  for (const [t1, t2] of ADJACENT_TIER_PAIRS) {
+    const adjM = males.filter((p) => p.tier === t1 || p.tier === t2).slice(0, 6);
+    const adjF = females.filter((p) => p.tier === t1 || p.tier === t2).slice(0, 6);
+    if (adjM.length < 2 || adjF.length < 2) continue;
+    for (let mi = 0; mi < adjM.length - 1; mi++) {
+      for (let mj = mi + 1; mj < adjM.length; mj++) {
+        for (let fi = 0; fi < adjF.length - 1; fi++) {
+          for (let fj = fi + 1; fj < adjF.length; fj++) {
+            evalMixedAndRecord(adjM[mi], adjM[mj], adjF[fi], adjF[fj]);
+          }
+        }
+      }
+    }
+  }
+
+  // Bucket 3: 일반 폴백
+  const poolM = prioritizePartnersForSelection(males, Math.min(4, males.length)).slice(
+    0,
+    Math.min(8, males.length)
+  );
+  const poolF = prioritizePartnersForSelection(females, Math.min(4, females.length)).slice(
+    0,
+    Math.min(8, females.length)
+  );
+  for (let mi = 0; mi < poolM.length - 1; mi++) {
+    for (let mj = mi + 1; mj < poolM.length; mj++) {
+      for (let fi = 0; fi < poolF.length - 1; fi++) {
+        for (let fj = fi + 1; fj < poolF.length; fj++) {
+          evalMixedAndRecord(poolM[mi], poolM[mj], poolF[fi], poolF[fj]);
+        }
+      }
+    }
+  }
+
+  return {
+    chosen: [...bestM, ...bestF],
+    teamA: bestBalanced.teamA,
+    teamB: bestBalanced.teamB,
+  };
+}
+
 export function buildStrictDoublesMatches(
   candidates: Player[],
   maxMatchesToForm: number,
@@ -2770,35 +3882,45 @@ export function buildStrictDoublesMatches(
   const males = candidates.filter((p) => p.gender === 'M');
   const females = candidates.filter((p) => p.gender === 'F');
 
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
+
   // Check if same-tier groups exist in MD (4M), WD (4F), or XD (2M+2F)
-  const sameTierMD = findFairSameTierSameGender(
-    males,
-    options.avoidDuplicatePartners,
-    undefined,
-    undefined,
-    candidates,
-    options.avoidConsecutiveRests,
-    options.mode
-  );
-  const sameTierWD = findFairSameTierSameGender(
-    females,
-    options.avoidDuplicatePartners,
-    undefined,
-    undefined,
-    candidates,
-    options.avoidConsecutiveRests,
-    options.mode
-  );
-  const sameTierXD = findFairSameTierMixedGender(
-    males,
-    females,
-    options.avoidDuplicatePartners,
-    undefined,
-    undefined,
-    candidates,
-    options.avoidConsecutiveRests,
-    options.mode
-  );
+  const sameTierMD = !allowSameGender
+    ? null
+    : findFairSameTierSameGender(
+        males,
+        options.avoidDuplicatePartners,
+        undefined,
+        undefined,
+        candidates,
+        options.avoidConsecutiveRests,
+        options.mode
+      );
+  const sameTierWD = !allowSameGender
+    ? null
+    : findFairSameTierSameGender(
+        females,
+        options.avoidDuplicatePartners,
+        undefined,
+        undefined,
+        candidates,
+        options.avoidConsecutiveRests,
+        options.mode
+      );
+  const sameTierXD = !allowMixed
+    ? null
+    : findFairSameTierMixedGender(
+        males,
+        females,
+        options.avoidDuplicatePartners,
+        undefined,
+        undefined,
+        candidates,
+        options.avoidConsecutiveRests,
+        options.mode
+      );
 
   // Search optimal combination of:
   // m = 남복 (4M), w = 여복 (4F), x = 정규 혼복 (2M+2F),
@@ -2812,7 +3934,7 @@ export function buildStrictDoublesMatches(
   let bestScore = -Infinity;
 
   const maxX =
-    options.mode === 'doubles_only'
+    !allowMixed
       ? 0
       : Math.min(
           Math.floor(males.length / 2),
@@ -2850,18 +3972,18 @@ export function buildStrictDoublesMatches(
   for (let x = 0; x <= maxX; x++) {
     const remM1 = males.length - 2 * x;
     const remF1 = females.length - 2 * x;
-    const maxM = Math.min(Math.floor(remM1 / 4), maxMatchesToForm - x);
+    const maxM = allowSameGender ? Math.min(Math.floor(remM1 / 4), maxMatchesToForm - x) : 0;
 
     for (let m = 0; m <= maxM; m++) {
       const remM2 = remM1 - 4 * m;
-      const maxW = Math.min(Math.floor(remF1 / 4), maxMatchesToForm - x - m);
+      const maxW = allowSameGender ? Math.min(Math.floor(remF1 / 4), maxMatchesToForm - x - m) : 0;
 
       for (let w = 0; w <= maxW; w++) {
         const remF2 = remF1 - 4 * w;
 
         // Can we form 3M + 1F (3:1)?
-        // 옵션설정 복식조편성방식(알고리즘)의 '완전 랜덤'을 선택했을 때만 3:1 편성 허용
-        const allow3to1 = options.mode === 'random';
+        // 옵션설정 복식조편성방식(알고리즘)의 '완전 랜덤'이고 종목 전용(복식우선/혼복우선)이 아닐 때만 3:1 편성 허용
+        const allow3to1 = options.mode === 'random' && allowMixed && allowSameGender;
         const maxX3M = allow3to1
           ? Math.min(Math.floor(remM2 / 3), remF2, maxMatchesToForm - x - m - w)
           : 0;
@@ -2890,7 +4012,7 @@ export function buildStrictDoublesMatches(
             let score = total * 100000;
 
             // 지정 파트너 쌍이 같은 코트에서 뛸 수 있는 종목 구성에 가산점 부여 (배정률 약 20% 이상 향상)
-            if (options.mode !== 'doubles_only' && mixedPartnerPairsCount > 0 && x > 0) {
+            if (allowMixed && mixedPartnerPairsCount > 0 && x > 0) {
               score += Math.min(x, mixedPartnerPairsCount) * 32000;
             }
             if (malePartnerPairsCount > 0 && m > 0) {
@@ -2902,13 +4024,13 @@ export function buildStrictDoublesMatches(
 
             // 동일 급수 4명 경기가 가능한 종목 포함 시 가산점 (완전 랜덤 모드 제외)
             if (options.mode !== 'random') {
-              if (options.mode !== 'mixed_preference' && sameTierMD && sameTierMD.usageCount <= minSameUsage && m > 0) {
+              if (genderPriority !== 'mixed_first' && sameTierMD && sameTierMD.usageCount <= minSameUsage && m > 0) {
                 score += 45000;
               }
-              if (options.mode !== 'mixed_preference' && sameTierWD && sameTierWD.usageCount <= minSameUsage && w > 0) {
+              if (genderPriority !== 'mixed_first' && sameTierWD && sameTierWD.usageCount <= minSameUsage && w > 0) {
                 score += 45000;
               }
-              if (options.mode !== 'doubles_only' && sameTierXD && sameTierXD.usageCount <= minSameUsage && x > 0) {
+              if (allowMixed && sameTierXD && sameTierXD.usageCount <= minSameUsage && x > 0) {
                 score += 45000;
               }
             }
@@ -2919,16 +4041,29 @@ export function buildStrictDoublesMatches(
             const mRate = males.length > 0 ? malesUsed / males.length : 0;
             const fRate = females.length > 0 ? femalesUsed / females.length : 0;
             const genderDisparity = Math.abs(mRate - fRate);
-            if (options.mode !== 'mixed_preference' && options.mode !== 'doubles_only') {
+            if (genderPriority === 'none') {
               score -= genderDisparity * 60000;
             }
 
-            if (options.mode === 'doubles_only') {
-              // 복식 우선: 남복(4M) 및 여복(4F) 전용 (혼복 배제)
+            if (genderPriority === 'same_gender_first') {
+              // 복식우선: 남복(4M) 및 여복(4F) 전용 (혼복 배제)
               score += (m + w) * 80000 - genderDisparity * 40000;
-            } else if (options.mode === 'mixed_preference') {
-              // 혼복 우선: 2남 2녀가 가능한 한 정규 혼복(XD)을 최우선 편성
-              score += x * 350000 + (m + w) * 1000;
+              if (options.mode === 'skill_first') {
+                if (sameTierMD && m > 0) score += 90000;
+                if (sameTierWD && w > 0) score += 90000;
+              }
+            } else if (genderPriority === 'mixed_first') {
+              // 혼복우선: 정규 혼복(2남 2여) 전용 편성 (남복·여복 배제)
+              score += x * 350000;
+              if (options.mode === 'skill_first' && sameTierXD && x > 0) {
+                score += 90000;
+              }
+            } else if (options.mode === 'skill_first') {
+              // 실력 우선: 같은 급수 최우선, 부족 시 ±1급수 우선 편성 (동일 급수/인접 급수 종목에 가산점)
+              score += (m + w) * 35000 + x * 12000;
+              if (sameTierMD && m > 0) score += 90000;
+              if (sameTierWD && w > 0) score += 90000;
+              if (sameTierXD && x > 0) score += 90000;
             } else if (options.mode === 'balanced') {
               // 실력 밸런스: 급수 밸런스 중심
               score += (m + w) * 40000 + x * 5000;
@@ -3045,13 +4180,16 @@ export function buildStrictDoublesMatches(
           )
         : null;
 
-    if (options.mode === 'mixed_preference' && remXMatches > 0) {
+    if (genderPriority === 'mixed_first' && remXMatches > 0) {
       nextType = 'XD';
-    } else if (options.mode !== 'random' && shouldPreferSameTierMatch()) {
+    } else if (
+      options.mode !== 'random' &&
+      (options.mode === 'skill_first' || shouldPreferSameTierMatch())
+    ) {
       const sameCandidates: { type: 'MD' | 'WD' | 'XD'; usage: number }[] = [];
       if (availSameM) sameCandidates.push({ type: 'MD', usage: availSameM.usageCount });
       if (availSameW) sameCandidates.push({ type: 'WD', usage: availSameW.usageCount });
-      if (availSameX && options.mode !== 'doubles_only') {
+      if (availSameX && allowMixed) {
         sameCandidates.push({ type: 'XD', usage: availSameX.usageCount });
       }
       if (sameCandidates.length > 0) {
@@ -3079,6 +4217,15 @@ export function buildStrictDoublesMatches(
       let balanced: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] };
       if (options.mode === 'random') {
         balanced = selectRandomFourSameGender(
+          remainingMales,
+          options.avoidDuplicatePartners,
+          undefined,
+          undefined,
+          candidates,
+          options.avoidConsecutiveRests
+        );
+      } else if (options.mode === 'skill_first') {
+        balanced = selectSkillFirstFourCandidates(
           remainingMales,
           options.avoidDuplicatePartners,
           undefined,
@@ -3129,6 +4276,15 @@ export function buildStrictDoublesMatches(
           candidates,
           options.avoidConsecutiveRests
         );
+      } else if (options.mode === 'skill_first') {
+        balanced = selectSkillFirstFourCandidates(
+          remainingFemales,
+          options.avoidDuplicatePartners,
+          undefined,
+          undefined,
+          candidates,
+          options.avoidConsecutiveRests
+        );
       } else {
         balanced = selectBalancedFourCandidates(
           remainingFemales,
@@ -3165,6 +4321,16 @@ export function buildStrictDoublesMatches(
       let balanced: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] };
       if (options.mode === 'random') {
         balanced = selectRandomFourMixedGender(
+          remainingMales,
+          remainingFemales,
+          options.avoidDuplicatePartners,
+          undefined,
+          undefined,
+          candidates,
+          options.avoidConsecutiveRests
+        );
+      } else if (options.mode === 'skill_first') {
+        balanced = selectSkillFirstMixedCandidates(
           remainingMales,
           remainingFemales,
           options.avoidDuplicatePartners,
@@ -3276,7 +4442,13 @@ export function buildStrictDoublesMatches(
     });
   }
 
-  const assignedPlayerIds = matches.flatMap((m) => [
+  const conflictFreeMatches = enforceMatchExclusionOnMatchBatch(
+    matches,
+    candidates,
+    options
+  );
+
+  const assignedPlayerIds = conflictFreeMatches.flatMap((m) => [
     m.teamA.player1Id,
     m.teamA.player2Id,
     m.teamB.player1Id,
@@ -3284,7 +4456,7 @@ export function buildStrictDoublesMatches(
   ]);
 
   return {
-    matches,
+    matches: conflictFreeMatches,
     assignedPlayerIds,
   };
 }
@@ -3377,15 +4549,22 @@ export function generateDoublesMatches(
     activeCourtIds,
     existingQueuedMatches
   );
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
   const nonHoldPlayers = rawActivePlayers.filter((p) => !specialHoldIds.has(p.id));
   const nonHoldMales = nonHoldPlayers.filter((p) => p.gender === 'M');
   const nonHoldFemales = nonHoldPlayers.filter((p) => p.gender === 'F');
   const canFormWithoutHold =
     nonHoldPlayers.length >= 4 &&
-    (nonHoldMales.length >= 4 ||
-      nonHoldFemales.length >= 4 ||
-      (options.mode !== 'doubles_only' && nonHoldMales.length >= 2 && nonHoldFemales.length >= 2) ||
-      (options.mode === 'random' && nonHoldMales.length >= 1 && nonHoldFemales.length >= 1));
+    ((allowSameGender && nonHoldMales.length >= 4) ||
+      (allowSameGender && nonHoldFemales.length >= 4) ||
+      (allowMixed && nonHoldMales.length >= 2 && nonHoldFemales.length >= 2) ||
+      (options.mode === 'random' &&
+        allowMixed &&
+        allowSameGender &&
+        nonHoldMales.length >= 1 &&
+        nonHoldFemales.length >= 1));
 
   const activePlayers = canFormWithoutHold ? nonHoldPlayers : rawActivePlayers;
 
@@ -3436,11 +4615,21 @@ export function generateDoublesMatches(
   );
 
   if (matches.length === 0) {
+    if (hasExcludedPairInGroup(activePlayers)) {
+      throw new Error(
+        '매칭 차단 설정으로 인해 현재 인원으로 편성 가능한 경기가 없습니다. 참가자를 추가하거나 전체 회원 관리의 매칭 차단 설정을 확인해 주세요.'
+      );
+    }
     const malesCount = activePlayers.filter((p) => p.gender === 'M').length;
     const femalesCount = activePlayers.filter((p) => p.gender === 'F').length;
-    if (options.mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       throw new Error(
-        `복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (현재 활성: 남 ${malesCount}명, 여 ${femalesCount}명)`
+        `복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (현재 활성: 남 ${malesCount}명, 여 ${femalesCount}명)`
+      );
+    }
+    if (genderPriority === 'mixed_first') {
+      throw new Error(
+        `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (현재 활성: 남 ${malesCount}명, 여 ${femalesCount}명)`
       );
     }
     throw new Error(
@@ -3797,6 +4986,9 @@ export function generateNextQueuedMatches(
     options.mixedSessionMatches ??
     normalExistingQueue.filter((m) => m.title?.includes('혼복')).length;
 
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
   const effectiveCourtCount = Math.max(1, options.courtCount || 1);
 
   for (let matchIdx = 0; matchIdx < matchCountToGenerate; matchIdx++) {
@@ -3867,12 +5059,16 @@ export function generateNextQueuedMatches(
     const nonHoldFemales = nonHoldCandidates.filter((p) => p.gender === 'F');
     const canFormWithoutHold =
       nonHoldCandidates.length >= 4 &&
-      (nonHoldMales.length >= 4 ||
-        nonHoldFemales.length >= 4 ||
-        (options.mode !== 'doubles_only' &&
+      ((allowSameGender && nonHoldMales.length >= 4) ||
+        (allowSameGender && nonHoldFemales.length >= 4) ||
+        (allowMixed &&
           nonHoldMales.length >= 2 &&
           nonHoldFemales.length >= 2) ||
-        (options.mode === 'random' && nonHoldMales.length >= 1 && nonHoldFemales.length >= 1));
+        (options.mode === 'random' &&
+          allowMixed &&
+          allowSameGender &&
+          nonHoldMales.length >= 1 &&
+          nonHoldFemales.length >= 1));
 
     if (!canFormWithoutHold) {
       specialHoldIds.forEach((holdId) => {
@@ -3955,10 +5151,12 @@ export function generateNextQueuedMatches(
     const nonWaveMales = nonWaveCandidates.filter((p) => p.gender === 'M');
     const nonWaveFemales = nonWaveCandidates.filter((p) => p.gender === 'F');
     const canFormMatchWithoutWaveDuplicates =
-      nonWaveMales.length >= 4 ||
-      nonWaveFemales.length >= 4 ||
-      (options.mode !== 'doubles_only' && nonWaveMales.length >= 2 && nonWaveFemales.length >= 2) ||
+      (allowSameGender && nonWaveMales.length >= 4) ||
+      (allowSameGender && nonWaveFemales.length >= 4) ||
+      (allowMixed && nonWaveMales.length >= 2 && nonWaveFemales.length >= 2) ||
       (options.mode === 'random' &&
+        allowMixed &&
+        allowSameGender &&
         nonWaveCandidates.length >= 4 &&
         nonWaveMales.length >= 1 &&
         nonWaveFemales.length >= 1);
@@ -3970,26 +5168,30 @@ export function generateNextQueuedMatches(
     const activeMales = candidates.filter((p) => p.gender === 'M');
     const activeFemales = candidates.filter((p) => p.gender === 'F');
 
-    const sameTierWD = findFairSameTierSameGender(
-      activeFemales,
-      options.avoidDuplicatePartners,
-      effectiveAssignedCount,
-      playerAssignedCount,
-      allPlayers,
-      options.avoidConsecutiveRests,
-      options.mode
-    );
-    const sameTierMD = findFairSameTierSameGender(
-      activeMales,
-      options.avoidDuplicatePartners,
-      effectiveAssignedCount,
-      playerAssignedCount,
-      allPlayers,
-      options.avoidConsecutiveRests,
-      options.mode
-    );
+    const sameTierWD = !allowSameGender
+      ? null
+      : findFairSameTierSameGender(
+          activeFemales,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests,
+          options.mode
+        );
+    const sameTierMD = !allowSameGender
+      ? null
+      : findFairSameTierSameGender(
+          activeMales,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests,
+          options.mode
+        );
     const sameTierXD =
-      options.mode === 'doubles_only'
+      !allowMixed
         ? null
         : findFairSameTierMixedGender(
             activeMales,
@@ -4008,24 +5210,26 @@ export function generateNextQueuedMatches(
     const lowestAvailableSameTier = availSameTierList[0]?.tier;
     const minAvailSameUsage = availSameTierList[0]?.usageCount ?? Infinity;
     const preferSameTierNow =
-      options.mode !== 'random' && shouldPreferSameTierMatch(lowestAvailableSameTier);
+      options.mode === 'skill_first'
+        ? true
+        : options.mode !== 'random' && shouldPreferSameTierMatch(lowestAvailableSameTier);
 
     const assignmentWeight = 350000;
     const maxAssignedWeight = 200000;
 
-    // 모드별 보너스 산출 (실력 밸런스/완전 랜덤 모드에서는 15게임당 3~4.5게임 약 25% 비율 적용)
+    // 성별 우선순위별 보너스 산출 (없음일 때는 15게임당 3~4.5게임 약 25% 비율 적용)
     let wdBaseBonus = 35000;
     let mdBaseBonus = 35000;
     let xdBonus = 10000;
 
-    if (options.mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       wdBaseBonus = 60000;
       mdBaseBonus = 60000;
       xdBonus = -1000000;
-    } else if (options.mode === 'mixed_preference') {
-      // 혼복 우선 모드: 2남 2녀가 가능한 상황이면 정규 혼복(XD)을 최우선 편성
-      wdBaseBonus = 5000;
-      mdBaseBonus = 5000;
+    } else if (genderPriority === 'mixed_first') {
+      // 혼복우선: 정규 혼복(2남 2여) 전용 편성 (남복·여복 배제)
+      wdBaseBonus = -1000000;
+      mdBaseBonus = -1000000;
       xdBonus = 800000;
     } else {
       // 실력 밸런스 및 완전 랜덤: 복식(남복·여복) 약 75% : 혼복 약 25% (15게임당 3~4.5게임)
@@ -4064,10 +5268,25 @@ export function generateNextQueuedMatches(
     }[] = [];
 
     // 1. Can we form 여복 (4 females)?
-    if (activeFemales.length >= 4) {
+    if (allowSameGender && activeFemales.length >= 4) {
       let tierBonus = 0;
       let wdEval: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] };
-      if (options.mode === 'balanced' || options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
+      if (options.mode === 'skill_first') {
+        wdEval = selectSkillFirstFourCandidates(
+          activeFemales,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        const tA = (TIER_SCORES[wdEval.teamA[0].tier] || 1) + (TIER_SCORES[wdEval.teamA[1].tier] || 1);
+        const tB = (TIER_SCORES[wdEval.teamB[0].tier] || 1) + (TIER_SCORES[wdEval.teamB[1].tier] || 1);
+        const diff = Math.abs(tA - tB);
+        const spread = getFourTierSpread(wdEval.chosen);
+        tierBonus =
+          (spread === 0 ? 180000 : spread === 1 ? 90000 : -spread * 60000) + (3 - diff) * 3500;
+      } else if (options.mode === 'balanced') {
         wdEval = selectBalancedFourCandidates(
           activeFemales,
           options.avoidDuplicatePartners,
@@ -4107,13 +5326,13 @@ export function generateNextQueuedMatches(
       let sameTierTypeBonus = 0;
       if (
         options.mode !== 'random' &&
-        options.mode !== 'mixed_preference' &&
+        options.mode !== 'skill_first' &&
         preferSameTierNow &&
         sameTierWD &&
         sameTierWD.usageCount === minAvailSameUsage
       ) {
         sameTierTypeBonus = sameTierWD.usageCount <= minSameUsage ? 150000 : 40000;
-      } else if (options.mode !== 'random' && !isSameTierFour(wdChosen)) {
+      } else if (options.mode !== 'random' && options.mode !== 'skill_first' && !isSameTierFour(wdChosen)) {
         const breakPen = wdChosen.reduce(
           (sum, p) => sum + getUnplayedSameTierBreakPenalty(p, baseCandidatePool, playerAssignedCount),
           0
@@ -4151,10 +5370,25 @@ export function generateNextQueuedMatches(
     }
 
     // 2. Can we form 남복 (4 males)?
-    if (activeMales.length >= 4) {
+    if (allowSameGender && activeMales.length >= 4) {
       let tierBonus = 0;
       let mdEval: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] };
-      if (options.mode === 'balanced' || options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
+      if (options.mode === 'skill_first') {
+        mdEval = selectSkillFirstFourCandidates(
+          activeMales,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        const tA = (TIER_SCORES[mdEval.teamA[0].tier] || 1) + (TIER_SCORES[mdEval.teamA[1].tier] || 1);
+        const tB = (TIER_SCORES[mdEval.teamB[0].tier] || 1) + (TIER_SCORES[mdEval.teamB[1].tier] || 1);
+        const diff = Math.abs(tA - tB);
+        const spread = getFourTierSpread(mdEval.chosen);
+        tierBonus =
+          (spread === 0 ? 180000 : spread === 1 ? 90000 : -spread * 60000) + (3 - diff) * 3500;
+      } else if (options.mode === 'balanced') {
         mdEval = selectBalancedFourCandidates(
           activeMales,
           options.avoidDuplicatePartners,
@@ -4194,13 +5428,13 @@ export function generateNextQueuedMatches(
       let sameTierTypeBonus = 0;
       if (
         options.mode !== 'random' &&
-        options.mode !== 'mixed_preference' &&
+        options.mode !== 'skill_first' &&
         preferSameTierNow &&
         sameTierMD &&
         sameTierMD.usageCount === minAvailSameUsage
       ) {
         sameTierTypeBonus = sameTierMD.usageCount <= minSameUsage ? 150000 : 40000;
-      } else if (options.mode !== 'random' && !isSameTierFour(mdChosen)) {
+      } else if (options.mode !== 'random' && options.mode !== 'skill_first' && !isSameTierFour(mdChosen)) {
         const breakPen = mdChosen.reduce(
           (sum, p) => sum + getUnplayedSameTierBreakPenalty(p, baseCandidatePool, playerAssignedCount),
           0
@@ -4239,13 +5473,29 @@ export function generateNextQueuedMatches(
 
     // 3. Can we form 혼복 (2 males + 2 females)?
     if (
-      options.mode !== 'doubles_only' &&
+      allowMixed &&
       activeMales.length >= 2 &&
       activeFemales.length >= 2
     ) {
       let tierBonus = 0;
       let xdEval: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] };
-      if (options.mode === 'balanced' || options.mode === 'mixed_preference') {
+      if (options.mode === 'skill_first') {
+        xdEval = selectSkillFirstMixedCandidates(
+          activeMales,
+          activeFemales,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        const tA = (TIER_SCORES[xdEval.teamA[0].tier] || 1) + (TIER_SCORES[xdEval.teamA[1].tier] || 1);
+        const tB = (TIER_SCORES[xdEval.teamB[0].tier] || 1) + (TIER_SCORES[xdEval.teamB[1].tier] || 1);
+        const diff = Math.abs(tA - tB);
+        const spread = getFourTierSpread(xdEval.chosen);
+        tierBonus =
+          (spread === 0 ? 180000 : spread === 1 ? 90000 : -spread * 60000) + (3 - diff) * 3500;
+      } else if (options.mode === 'balanced') {
         xdEval = selectBalancedMixedCandidates(
           activeMales,
           activeFemales,
@@ -4285,9 +5535,15 @@ export function generateNextQueuedMatches(
           xdChosen.reduce((s, p) => s + (p.consecutiveRestRounds || 0), 0) * 15000
         : 0;
       let sameTierTypeBonus = 0;
-      if (options.mode !== 'random' && preferSameTierNow && sameTierXD && sameTierXD.usageCount === minAvailSameUsage) {
+      if (
+        options.mode !== 'random' &&
+        options.mode !== 'skill_first' &&
+        preferSameTierNow &&
+        sameTierXD &&
+        sameTierXD.usageCount === minAvailSameUsage
+      ) {
         sameTierTypeBonus = sameTierXD.usageCount <= minSameUsage ? 160000 : 45000;
-      } else if (options.mode !== 'random' && !isSameTierFour(xdChosen)) {
+      } else if (options.mode !== 'random' && options.mode !== 'skill_first' && !isSameTierFour(xdChosen)) {
         const breakPen = xdChosen.reduce(
           (sum, p) => sum + getUnplayedSameTierBreakPenalty(p, baseCandidatePool, playerAssignedCount),
           0
@@ -4326,9 +5582,11 @@ export function generateNextQueuedMatches(
     }
 
     // 4. Can we form 3:1 혼복 (3 males + 1 female)?
-    // 완전 랜덤 모드에서 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형일 때만 허용
+    // 완전 랜덤 모드에서 종목 전용(복식우선/혼복우선)이 아니고 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형일 때만 허용
     if (
       options.mode === 'random' &&
+      allowMixed &&
+      allowSameGender &&
       activeMales.length >= 3 &&
       activeFemales.length >= 1 &&
       activeMales.length < 4 &&
@@ -4350,9 +5608,11 @@ export function generateNextQueuedMatches(
     }
 
     // 5. Can we form 3:1 혼복 (3 females + 1 male)?
-    // 완전 랜덤 모드에서 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형일 때만 허용
+    // 완전 랜덤 모드에서 종목 전용(복식우선/혼복우선)이 아니고 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형일 때만 허용
     if (
       options.mode === 'random' &&
+      allowMixed &&
+      allowSameGender &&
       activeFemales.length >= 3 &&
       activeMales.length >= 1 &&
       activeFemales.length < 4 &&
@@ -4433,31 +5693,33 @@ export function generateNextQueuedMatches(
       teamA = xdRes.teamA;
       teamB = xdRes.teamB;
     } else if (chosenType === 'X3M') {
-      const topM = activeMales.slice(0, 3);
-      const topF = activeFemales.slice(0, 1);
-      chosenPlayers = [...topM, ...topF];
       matchTitle = '혼복(3:1)';
-      const balanced = balanceThreeAndOne(
-        topF[0],
-        [topM[0], topM[1], topM[2]],
+      const x3mRes = selectRandomThreeAndOne(
+        activeMales,
+        activeFemales,
         options.avoidDuplicatePartners,
-        options.mode
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
       );
-      teamA = balanced.teamA;
-      teamB = balanced.teamB;
+      chosenPlayers = x3mRes.chosen;
+      teamA = x3mRes.teamA;
+      teamB = x3mRes.teamB;
     } else {
-      const topF = activeFemales.slice(0, 3);
-      const topM = activeMales.slice(0, 1);
-      chosenPlayers = [...topF, ...topM];
       matchTitle = '혼복(3:1)';
-      const balanced = balanceThreeAndOne(
-        topM[0],
-        [topF[0], topF[1], topF[2]],
+      const x3fRes = selectRandomThreeAndOne(
+        activeFemales,
+        activeMales,
         options.avoidDuplicatePartners,
-        options.mode
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
       );
-      teamA = balanced.teamA;
-      teamB = balanced.teamB;
+      chosenPlayers = x3fRes.chosen;
+      teamA = x3fRes.teamA;
+      teamB = x3fRes.teamB;
     }
 
     recordFormedMatchTierPattern(chosenPlayers);
@@ -4467,7 +5729,7 @@ export function generateNextQueuedMatches(
     }
     sessionTotalCount++;
 
-    const newMatch: CourtMatch = {
+    const rawNewMatch: CourtMatch = {
       id: generateId(),
       courtNumber: 0,
       round: currentRoundNumber,
@@ -4485,6 +5747,29 @@ export function generateNextQueuedMatches(
       title: matchTitle,
       startedAt: Date.now(),
     };
+
+    const newMatch = hasExcludedPairInGroup(chosenPlayers)
+      ? enforceMatchExclusionOnSingleMatch(rawNewMatch, activePlayers, options)
+      : rawNewMatch;
+
+    if (!newMatch) {
+      break;
+    }
+
+    const finalChosenIds = [
+      newMatch.teamA.player1Id,
+      newMatch.teamA.player2Id,
+      newMatch.teamB.player1Id,
+      newMatch.teamB.player2Id,
+    ];
+    const finalChosenPlayers = finalChosenIds
+      .map((id) => activePlayers.find((p) => p.id === id))
+      .filter((p): p is Player => Boolean(p));
+    if (finalChosenPlayers.length === 4) {
+      chosenPlayers = finalChosenPlayers;
+      teamA = [finalChosenPlayers[0], finalChosenPlayers[1]];
+      teamB = [finalChosenPlayers[2], finalChosenPlayers[3]];
+    }
 
     queuedMatches.push(newMatch);
 
@@ -4518,12 +5803,28 @@ export function generateNextQueuedMatches(
     updateInMemoryMatchHistory(activePlayers, teamA, teamB);
   }
 
-  if (queuedMatches.length === 0) {
+  const verifiedQueuedMatches = enforceMatchExclusionOnMatchBatch(
+    queuedMatches,
+    activePlayers,
+    options
+  );
+
+  if (verifiedQueuedMatches.length === 0) {
     const malesCount = activePlayers.filter((p) => p.gender === 'M').length;
     const femalesCount = activePlayers.filter((p) => p.gender === 'F').length;
-    if (options.mode === 'doubles_only') {
+    if (activePlayers.length >= 4 && activePlayers.some((p) => (p.excludedPlayerIds?.length || 0) > 0)) {
       throw new Error(
-        `복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (현재 출전 가능: 남 ${malesCount}명, 여 ${femalesCount}명)`
+        '매칭 차단 설정으로 인해 현재 출전 가능한 인원으로는 같은 코트에 배정할 수 있는 조합이 없습니다.'
+      );
+    }
+    if (genderPriority === 'same_gender_first') {
+      throw new Error(
+        `복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (현재 출전 가능: 남 ${malesCount}명, 여 ${femalesCount}명)`
+      );
+    }
+    if (genderPriority === 'mixed_first') {
+      throw new Error(
+        `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (현재 출전 가능: 남 ${malesCount}명, 여 ${femalesCount}명)`
       );
     }
     throw new Error(
@@ -4531,9 +5832,20 @@ export function generateNextQueuedMatches(
     );
   }
 
+  const finalAssignedIds = Array.from(
+    new Set(
+      verifiedQueuedMatches.flatMap((m) => [
+        m.teamA.player1Id,
+        m.teamA.player2Id,
+        m.teamB.player1Id,
+        m.teamB.player2Id,
+      ])
+    )
+  );
+
   return {
-    queuedMatches,
-    assignedPlayerIds: Array.from(assignedPlayerIdsSet),
+    queuedMatches: verifiedQueuedMatches,
+    assignedPlayerIds: finalAssignedIds,
   };
 }
 
@@ -4584,15 +5896,22 @@ export function generateSingleCourtMatch(
     existingQueuedMatches
   );
 
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
   const nonHoldPlayers = rawActivePlayers.filter((p) => !specialHoldIds.has(p.id));
   const nonHoldMales = nonHoldPlayers.filter((p) => p.gender === 'M');
   const nonHoldFemales = nonHoldPlayers.filter((p) => p.gender === 'F');
   const canFormWithoutSpecialHold =
     nonHoldPlayers.length >= 4 &&
-    (nonHoldMales.length >= 4 ||
-      nonHoldFemales.length >= 4 ||
-      (options.mode !== 'doubles_only' && nonHoldMales.length >= 2 && nonHoldFemales.length >= 2) ||
-      (options.mode === 'random' && nonHoldMales.length >= 1 && nonHoldFemales.length >= 1));
+    ((allowSameGender && nonHoldMales.length >= 4) ||
+      (allowSameGender && nonHoldFemales.length >= 4) ||
+      (allowMixed && nonHoldMales.length >= 2 && nonHoldFemales.length >= 2) ||
+      (options.mode === 'random' &&
+        allowMixed &&
+        allowSameGender &&
+        nonHoldMales.length >= 1 &&
+        nonHoldFemales.length >= 1));
 
   const activePlayers = canFormWithoutSpecialHold ? nonHoldPlayers : rawActivePlayers;
 
@@ -4758,26 +6077,30 @@ export function generateSingleCourtMatch(
     options.mixedSessionMatches ??
     existingQueuedMatches.filter((m) => m.title?.includes('혼복')).length;
 
-  const sameTierWD = findFairSameTierSameGender(
-    females,
-    options.avoidDuplicatePartners,
-    effectiveAssignedMap,
-    rawAssignedMap,
-    allPlayers,
-    options.avoidConsecutiveRests,
-    options.mode
-  );
-  const sameTierMD = findFairSameTierSameGender(
-    males,
-    options.avoidDuplicatePartners,
-    effectiveAssignedMap,
-    rawAssignedMap,
-    allPlayers,
-    options.avoidConsecutiveRests,
-    options.mode
-  );
+  const sameTierWD = !allowSameGender
+    ? null
+    : findFairSameTierSameGender(
+        females,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests,
+        options.mode
+      );
+  const sameTierMD = !allowSameGender
+    ? null
+    : findFairSameTierSameGender(
+        males,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests,
+        options.mode
+      );
   const sameTierXD =
-    options.mode === 'doubles_only'
+    !allowMixed
       ? null
       : findFairSameTierMixedGender(
           males,
@@ -4796,22 +6119,24 @@ export function generateSingleCourtMatch(
   const lowestAvailableSameTier = availSameList[0]?.tier;
   const minAvailSameUsage = availSameList[0]?.usageCount ?? Infinity;
   const preferSameTierNow =
-    options.mode !== 'random' && shouldPreferSameTierMatch(lowestAvailableSameTier);
+    options.mode === 'skill_first'
+      ? true
+      : options.mode !== 'random' && shouldPreferSameTierMatch(lowestAvailableSameTier);
 
-  // Determine base bonuses for MD, WD, and XD based on mode and session ratio
+  // Determine base bonuses for MD, WD, and XD based on genderPriority and session ratio
   let mdBaseBonus = 45000;
   let wdBaseBonus = 45000;
   let xdBaseBonus = 10000;
 
-  if (options.mode === 'doubles_only') {
-    // 복식 우선 모드: 남복(4M) 및 여복(4F) 전용 (혼복 배제)
+  if (genderPriority === 'same_gender_first') {
+    // 복식우선: 남복(4M) 및 여복(4F) 전용 (혼복 배제)
     mdBaseBonus = 60000;
     wdBaseBonus = 60000;
     xdBaseBonus = -1000000;
-  } else if (options.mode === 'mixed_preference') {
-    // 혼복 우선 모드: 2남 2녀가 가능한 상황이면 코트 단일 매칭 시 혼복 최우선 배정
-    mdBaseBonus = 5000;
-    wdBaseBonus = 5000;
+  } else if (genderPriority === 'mixed_first') {
+    // 혼복우선: 정규 혼복(2남 2여) 전용 편성 (남복·여복 배제)
+    mdBaseBonus = -1000000;
+    wdBaseBonus = -1000000;
     xdBaseBonus = 800000;
   } else {
     // 실력 밸런스 및 완전 랜덤: 복식(남복·여복) 약 75% : 혼복 약 25% (15게임당 3~4.5게임)
@@ -5026,26 +6351,36 @@ export function generateSingleCourtMatch(
     }
 
     const allSame = isSameTierFour(fourPlayers);
+    const tierSpread = getFourTierSpread(fourPlayers);
 
     if (options.mode !== 'random') {
       if (options.avoidConsecutiveRests) {
-        score -= preferSameTierNow && allSame ? rankPenalty * 2000 : rankPenalty * 15000;
+        score -=
+          options.mode === 'skill_first' && tierSpread <= 1
+            ? rankPenalty * 1500
+            : preferSameTierNow && allSame
+            ? rankPenalty * 2000
+            : rankPenalty * 15000;
 
         // 전체 대기 1순위 선수 (가장 오래 쉰 선수) 포함 시 강력한 가산점
         if (sortedCandidates.length > 0 && fourPlayers.some((p) => p.id === sortedCandidates[0].id)) {
-          score += 40000;
+          score += options.mode === 'skill_first' ? 15000 : 40000;
         }
 
         // 각 성별 대기 1순위 포함 가산점 (남복/여복/혼복 동등)
         if (type === 'MD' && poolMales.length > 0 && fourPlayers.some((p) => p.id === poolMales[0].id)) {
-          score += 30000;
+          score += options.mode === 'skill_first' ? 12000 : 30000;
         }
         if (type === 'WD' && poolFemales.length > 0 && fourPlayers.some((p) => p.id === poolFemales[0].id)) {
-          score += 30000;
+          score += options.mode === 'skill_first' ? 12000 : 30000;
         }
         if (type === 'XD') {
-          if (poolMales.length > 0 && fourPlayers.some((p) => p.id === poolMales[0].id)) score += 15000;
-          if (poolFemales.length > 0 && fourPlayers.some((p) => p.id === poolFemales[0].id)) score += 15000;
+          if (poolMales.length > 0 && fourPlayers.some((p) => p.id === poolMales[0].id)) {
+            score += options.mode === 'skill_first' ? 6000 : 15000;
+          }
+          if (poolFemales.length > 0 && fourPlayers.some((p) => p.id === poolFemales[0].id)) {
+            score += options.mode === 'skill_first' ? 6000 : 15000;
+          }
         }
       } else {
         // 직전 경기 휴식자 우선 출전 비체크 시: 동일 게임 수 내에서는 급수 밸런스/중복 방지가 우선 작동하도록 소폭의 순번 타이브레이커만 적용
@@ -5054,12 +6389,12 @@ export function generateSingleCourtMatch(
     }
 
     // 동일 급수 4명(A 4명, B 4명, C 4명, D 4명, 초심 4명) 및 초심~S 혼합 경기 교차 보너스 (완전 랜덤 제외)
-    if (options.mode !== 'random') {
+    if (options.mode !== 'random' && options.mode !== 'skill_first') {
       if (preferSameTierNow && allSame && excessAssigned <= 0.25 && lateEqualPenalty === 0) {
         const tUsage = getSameTierUsageCount(fourPlayers[0].tier);
         if (
           tUsage === minAvailSameUsage &&
-          !(options.mode === 'mixed_preference' && (type === 'MD' || type === 'WD'))
+          !(genderPriority === 'mixed_first' && (type === 'MD' || type === 'WD'))
         ) {
           score += 240000 - tUsage * 30000;
         }
@@ -5088,13 +6423,21 @@ export function generateSingleCourtMatch(
     score -= pairPenalty;
     score += getSameCourtPartnerBonus(fourPlayers);
 
-    // 급수 밸런스(tierDiff) 반영
-    if (options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
-      score -= tierDiff * 10000;
+    // 급수 밸런스(tierDiff) 및 실력 우선(tierSpread) 반영
+    if (options.mode === 'skill_first') {
+      if (tierSpread === 0) {
+        // 1순위: 같은 급수 4명 최우선
+        score += 240000;
+      } else if (tierSpread === 1) {
+        // 2순위: 같은 급수 부족 시 한 급수 위/아래(±1급수) 매칭
+        score += 120000;
+      } else {
+        // 3순위: ±1급수도 불가능할 때만 최소 편차 폴백
+        score -= (tierSpread - 1) * 140000;
+      }
+      score -= tierDiff * 12000;
       if (tierDiff === 0) score += 20000;
       else if (tierDiff === 1) score += 12000;
-      else if (tierDiff === 2) score += 5000;
-      else score -= (tierDiff - 2) * 10000;
     } else if (options.mode === 'balanced') {
       score -= tierDiff * 12000;
       if (tierDiff === 0) score += 20000;
@@ -5120,7 +6463,7 @@ export function generateSingleCourtMatch(
   };
 
   // 1. Evaluate Men's Doubles (남복 4M)
-  if (poolMales.length >= 4) {
+  if (allowSameGender && poolMales.length >= 4) {
     for (let i = 0; i < poolMales.length - 3; i++) {
       for (let j = i + 1; j < poolMales.length - 2; j++) {
         for (let k = j + 1; k < poolMales.length - 1; k++) {
@@ -5137,7 +6480,7 @@ export function generateSingleCourtMatch(
   }
 
   // 2. Evaluate Women's Doubles (여복 4F)
-  if (poolFemales.length >= 4) {
+  if (allowSameGender && poolFemales.length >= 4) {
     for (let i = 0; i < poolFemales.length - 3; i++) {
       for (let j = i + 1; j < poolFemales.length - 2; j++) {
         for (let k = j + 1; k < poolFemales.length - 1; k++) {
@@ -5155,7 +6498,7 @@ export function generateSingleCourtMatch(
 
   // 3. Evaluate Mixed Doubles (혼복 2M + 2F)
   if (
-    options.mode !== 'doubles_only' &&
+    allowMixed &&
     poolMales.length >= 2 &&
     poolFemales.length >= 2
   ) {
@@ -5171,64 +6514,126 @@ export function generateSingleCourtMatch(
     }
   }
 
-  // 4. In random mode: 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형 시 3:1 (3M+1F or 3F+1M) 후보 평가
-  if (options.mode === 'random') {
+  // 3.5. 실력 우선(skill_first) 모드에서는 POOL_LIMIT 바깥에 있는 동일 급수/±1급수 최적 조합도 전체 대기자 풀에서 반드시 후보에 포함
+  if (options.mode === 'skill_first') {
+    if (allowSameGender && males.length >= 4) {
+      const bestSkillMD = selectSkillFirstFourCandidates(
+        males,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
+      evaluateCandidateFour(bestSkillMD.chosen, 'MD', '남복');
+    }
+    if (allowSameGender && females.length >= 4) {
+      const bestSkillWD = selectSkillFirstFourCandidates(
+        females,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
+      evaluateCandidateFour(bestSkillWD.chosen, 'WD', '여복');
+    }
+    if (allowMixed && males.length >= 2 && females.length >= 2) {
+      const bestSkillXD = selectSkillFirstMixedCandidates(
+        males,
+        females,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
+      evaluateCandidateFour(bestSkillXD.chosen, 'XD', '혼복');
+    }
+  }
+
+  // 4. In random mode: 종목 전용(복식우선/혼복우선)이 아니고 정규 복식(4M/4F/2M2F) 형성이 불가능한 성비 불균형 시 3:1 (3M+1F or 3F+1M) 후보 평가
+  if (options.mode === 'random' && allowMixed && allowSameGender) {
     if (poolMales.length >= 3 && poolFemales.length >= 1 && poolFemales.length < 2 && poolMales.length < 4) {
-      const top3M = poolMales.slice(0, 3);
-      const top1F = poolFemales[0];
-      const balanced = balanceThreeAndOne(top1F, [top3M[0], top3M[1], top3M[2]], options.avoidDuplicatePartners, options.mode);
+      const x3mRes = selectRandomThreeAndOne(
+        poolMales,
+        poolFemales,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
       candidateOptions.push({
         type: 'X3M',
         title: '혼복(3:1)',
-        players: [top1F, ...top3M],
-        teamA: balanced.teamA,
-        teamB: balanced.teamB,
+        players: x3mRes.chosen,
+        teamA: x3mRes.teamA,
+        teamB: x3mRes.teamB,
         tierDiff: 0,
-        score: 30000 + (Math.random() - 0.5) * 40000,
+        score: 30000 + (dryRun ? 0 : (Math.random() - 0.5) * 40000),
       });
     }
     if (poolFemales.length >= 3 && poolMales.length >= 1 && poolMales.length < 2 && poolFemales.length < 4) {
-      const top3F = poolFemales.slice(0, 3);
-      const top1M = poolMales[0];
-      const balanced = balanceThreeAndOne(top1M, [top3F[0], top3F[1], top3F[2]], options.avoidDuplicatePartners, options.mode);
+      const x3fRes = selectRandomThreeAndOne(
+        poolFemales,
+        poolMales,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
       candidateOptions.push({
         type: 'X3F',
         title: '혼복(3:1)',
-        players: [top1M, ...top3F],
-        teamA: balanced.teamA,
-        teamB: balanced.teamB,
+        players: x3fRes.chosen,
+        teamA: x3fRes.teamA,
+        teamB: x3fRes.teamB,
         tierDiff: 0,
-        score: 30000 + (Math.random() - 0.5) * 40000,
+        score: 30000 + (dryRun ? 0 : (Math.random() - 0.5) * 40000),
       });
     }
   }
 
   // 5. Fallback if no pure standard 4M, 4F, or 2M+2F can be formed from pool:
-  // (e.g. only 3 males and 1 female, and options.mode === 'random')
-  if (candidateOptions.length === 0 && options.mode === 'random') {
+  // (e.g. only 3 males and 1 female, and options.mode === 'random' and allowMixed && allowSameGender)
+  if (candidateOptions.length === 0 && options.mode === 'random' && allowMixed && allowSameGender) {
     if (males.length >= 3 && females.length >= 1) {
-      const top3M = males.slice(0, 3);
-      const top1F = females[0];
-      const balanced = balanceThreeAndOne(top1F, [top3M[0], top3M[1], top3M[2]], options.avoidDuplicatePartners, options.mode);
+      const x3mRes = selectRandomThreeAndOne(
+        males,
+        females,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
       candidateOptions.push({
         type: 'X3M',
         title: '혼복(3:1)',
-        players: [top1F, ...top3M],
-        teamA: balanced.teamA,
-        teamB: balanced.teamB,
+        players: x3mRes.chosen,
+        teamA: x3mRes.teamA,
+        teamB: x3mRes.teamB,
         tierDiff: 0,
         score: 0,
       });
     } else if (females.length >= 3 && males.length >= 1) {
-      const top3F = females.slice(0, 3);
-      const top1M = males[0];
-      const balanced = balanceThreeAndOne(top1M, [top3F[0], top3F[1], top3F[2]], options.avoidDuplicatePartners, options.mode);
+      const x3fRes = selectRandomThreeAndOne(
+        females,
+        males,
+        options.avoidDuplicatePartners,
+        effectiveAssignedMap,
+        rawAssignedMap,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
       candidateOptions.push({
         type: 'X3F',
         title: '혼복(3:1)',
-        players: [top1M, ...top3F],
-        teamA: balanced.teamA,
-        teamB: balanced.teamB,
+        players: x3fRes.chosen,
+        teamA: x3fRes.teamA,
+        teamB: x3fRes.teamB,
         tierDiff: 0,
         score: 0,
       });
@@ -5236,9 +6641,14 @@ export function generateSingleCourtMatch(
   }
 
   if (candidateOptions.length === 0) {
-    if (options.mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       throw new Error(
-        `복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (대기 중: 남 ${males.length}명, 여 ${females.length}명)`
+        `복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (대기 중: 남 ${males.length}명, 여 ${females.length}명)`
+      );
+    }
+    if (genderPriority === 'mixed_first') {
+      throw new Error(
+        `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (대기 중: 남 ${males.length}명, 여 ${females.length}명)`
       );
     }
     throw new Error(
@@ -5246,13 +6656,15 @@ export function generateSingleCourtMatch(
     );
   }
 
-  candidateOptions.sort((a, b) => b.score - a.score);
+  candidateOptions.sort((a, b) => {
+    const aExcluded = countExcludedPairsInGroup(a.players);
+    const bExcluded = countExcludedPairsInGroup(b.players);
+    if (aExcluded !== bExcluded) return aExcluded - bExcluded;
+    return b.score - a.score;
+  });
   const best = candidateOptions[0];
-  if (!dryRun) {
-    recordFormedMatchTierPattern(best.players);
-  }
 
-  const match: CourtMatch = {
+  const rawMatch: CourtMatch = {
     id: generateId(),
     courtNumber,
     round: currentRoundNumber,
@@ -5271,9 +6683,33 @@ export function generateSingleCourtMatch(
     startedAt: Date.now(),
   };
 
+  const match = hasExcludedPairInGroup(best.players)
+    ? enforceMatchExclusionOnSingleMatch(rawMatch, sortedCandidates, options)
+    : rawMatch;
+
+  if (!match) {
+    throw new Error(
+      '매칭 차단 설정으로 인해 현재 대기 인원으로는 같은 코트에 배정할 수 있는 조합이 없습니다.'
+    );
+  }
+
+  const finalIds = [
+    match.teamA.player1Id,
+    match.teamA.player2Id,
+    match.teamB.player1Id,
+    match.teamB.player2Id,
+  ];
+  const finalPlayers = finalIds
+    .map((id) => sortedCandidates.find((p) => p.id === id))
+    .filter((p): p is Player => Boolean(p));
+
+  if (!dryRun && finalPlayers.length === 4) {
+    recordFormedMatchTierPattern(finalPlayers);
+  }
+
   return {
     match,
-    assignedPlayerIds: best.players.map((p) => p.id),
+    assignedPlayerIds: finalIds,
   };
 }
 
@@ -5286,18 +6722,44 @@ function pickBestSupplementaryCandidates(
   neededCount: number,
   isMixed: boolean,
   avoidDuplicatePartners: boolean,
-  avoidConsecutiveRests: boolean = true
+  avoidConsecutiveRests: boolean = true,
+  mode: MatchmakingMode = 'balanced'
 ): Player[] {
   if (candidates.length <= neededCount) {
     return candidates.slice(0, neededCount);
   }
 
-  const pool = prioritizePartnersForSelection(candidates, 8).slice(0, Math.min(8, candidates.length));
+  let pool: Player[];
+  if (mode === 'skill_first' && selected.length > 0) {
+    const selectedScores = selected.map((p) => TIER_SCORES[p.tier] || 1);
+    const minSel = Math.min(...selectedScores);
+    const maxSel = Math.max(...selectedScores);
+    const byProximity = [...candidates].sort((a, b) => {
+      const aScore = TIER_SCORES[a.tier] || 1;
+      const bScore = TIER_SCORES[b.tier] || 1;
+      const aSpread = Math.max(maxSel, aScore) - Math.min(minSel, aScore);
+      const bSpread = Math.max(maxSel, bScore) - Math.min(minSel, bScore);
+      if (aSpread !== bSpread) return aSpread - bSpread;
+      return candidates.indexOf(a) - candidates.indexOf(b);
+    });
+    const combined: Player[] = [];
+    const seen = new Set<string>();
+    for (const p of [...byProximity.slice(0, 10), ...prioritizePartnersForSelection(candidates, 8).slice(0, 8)]) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        combined.push(p);
+      }
+    }
+    pool = combined.slice(0, Math.min(12, combined.length));
+  } else {
+    pool = prioritizePartnersForSelection(candidates, 8).slice(0, Math.min(8, candidates.length));
+  }
+
   const topRestedCount = avoidConsecutiveRests
-    ? pool.slice(0, neededCount).filter((p) => (p.consecutiveRestRounds || 0) > 0).length
+    ? candidates.slice(0, neededCount).filter((p) => (p.consecutiveRestRounds || 0) > 0).length
     : 0;
   const topRestSum = avoidConsecutiveRests
-    ? pool.slice(0, neededCount).reduce((s, p) => s + (p.consecutiveRestRounds || 0), 0)
+    ? candidates.slice(0, neededCount).reduce((s, p) => s + (p.consecutiveRestRounds || 0), 0)
     : 0;
   const getRestPenalty = (picked: Player[]) => {
     if (!avoidConsecutiveRests) return 0;
@@ -5323,7 +6785,7 @@ function pickBestSupplementaryCandidates(
       ) {
         const m = four.filter((p) => p.gender === 'M');
         const f = four.filter((p) => p.gender === 'F');
-        const bal = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], avoidDuplicatePartners, 'balanced');
+        const bal = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], avoidDuplicatePartners, mode);
         const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
         const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
         diff = Math.abs(sA - sB);
@@ -5334,7 +6796,7 @@ function pickBestSupplementaryCandidates(
           getMatchOverlapPenalty(four, avoidDuplicatePartners) -
           getSameCourtPartnerBonus(four);
       } else if (four.length === 4) {
-        const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, 'balanced');
+        const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, mode);
         const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
         const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
         diff = Math.abs(sA - sB);
@@ -5345,7 +6807,9 @@ function pickBestSupplementaryCandidates(
           getMatchOverlapPenalty(four, avoidDuplicatePartners) -
           getSameCourtPartnerBonus(four);
       }
-      const score = diff * 1000 + i * 5 + penalty + getRestPenalty([pool[i]]);
+      const spreadPen = mode === 'skill_first' ? getSkillFirstTierPenalty(four) : 0;
+      const candIdx = Math.max(0, candidates.indexOf(pool[i]));
+      const score = spreadPen + diff * 1000 + candIdx * 5 + penalty + getRestPenalty([pool[i]]);
       if (score < bestScore) {
         bestScore = score;
         best = [pool[i]];
@@ -5369,7 +6833,7 @@ function pickBestSupplementaryCandidates(
         ) {
           const m = four.filter((p) => p.gender === 'M');
           const f = four.filter((p) => p.gender === 'F');
-          const bal = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], avoidDuplicatePartners, 'balanced');
+          const bal = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], avoidDuplicatePartners, mode);
           const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
           const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
           diff = Math.abs(sA - sB);
@@ -5380,7 +6844,7 @@ function pickBestSupplementaryCandidates(
             getMatchOverlapPenalty(four, avoidDuplicatePartners) -
             getSameCourtPartnerBonus(four);
         } else if (four.length === 4) {
-          const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, 'balanced');
+          const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, mode);
           const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
           const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
           diff = Math.abs(sA - sB);
@@ -5391,7 +6855,9 @@ function pickBestSupplementaryCandidates(
             getMatchOverlapPenalty(four, avoidDuplicatePartners) -
             getSameCourtPartnerBonus(four);
         }
-        const score = diff * 1000 + (i + j) * 5 + penalty + getRestPenalty([pool[i], pool[j]]);
+        const spreadPen = mode === 'skill_first' ? getSkillFirstTierPenalty(four) : 0;
+        const candIdxSum = Math.max(0, candidates.indexOf(pool[i])) + Math.max(0, candidates.indexOf(pool[j]));
+        const score = spreadPen + diff * 1000 + candIdxSum * 5 + penalty + getRestPenalty([pool[i], pool[j]]);
         if (score < bestScore) {
           bestScore = score;
           best = [pool[i], pool[j]];
@@ -5408,7 +6874,7 @@ function pickBestSupplementaryCandidates(
       for (let j = i + 1; j < pool.length - 1; j++) {
         for (let k = j + 1; k < pool.length; k++) {
           const four = [...selected, pool[i], pool[j], pool[k]];
-          const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, 'balanced');
+          const bal = balanceDoublesFour(four[0], four[1], four[2], four[3], avoidDuplicatePartners, mode);
           const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
           const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
           const diff = Math.abs(sA - sB);
@@ -5418,8 +6884,13 @@ function pickBestSupplementaryCandidates(
             getOpponentPenalty(bal.teamA, bal.teamB, avoidDuplicatePartners) +
             getMatchOverlapPenalty(four, avoidDuplicatePartners) -
             getSameCourtPartnerBonus(four);
+          const spreadPen = mode === 'skill_first' ? getSkillFirstTierPenalty(four) : 0;
+          const candIdxSum =
+            Math.max(0, candidates.indexOf(pool[i])) +
+            Math.max(0, candidates.indexOf(pool[j])) +
+            Math.max(0, candidates.indexOf(pool[k]));
           const score =
-            diff * 1000 + (i + j + k) * 5 + penalty + getRestPenalty([pool[i], pool[j], pool[k]]);
+            spreadPen + diff * 1000 + candIdxSum * 5 + penalty + getRestPenalty([pool[i], pool[j], pool[k]]);
           if (score < bestScore) {
             bestScore = score;
             best = [pool[i], pool[j], pool[k]];
@@ -5434,6 +6905,108 @@ function pickBestSupplementaryCandidates(
 }
 
 /**
+ * 완전 랜덤(random) 모드에서 선택한 선수(1~3명)의 부족한 슬롯을 공정 후보 풀에서 무작위 추첨하여 채웁니다.
+ * - 지정 파트너 최우선 포함
+ * - avoidConsecutiveRests 활성화 시 직전 경기 휴식자 우선 밴드 유지
+ * - avoidDuplicatePartners 활성화 시 파트너/상대/4인 구성 중복도가 가장 낮은 무작위 조합 선택
+ */
+function pickRandomSupplementaryCandidates(
+  selected: Player[],
+  candidates: Player[],
+  neededCount: number,
+  isMixed: boolean,
+  avoidDuplicatePartners: boolean,
+  avoidConsecutiveRests: boolean
+): Player[] {
+  if (candidates.length <= neededCount || neededCount <= 0) {
+    return candidates.slice(0, neededCount);
+  }
+
+  const partnerIdSet = new Set(selected.map((p) => p.partnerId).filter(Boolean));
+  const lockedPartners = candidates.filter(
+    (c) => partnerIdSet.has(c.id) || selected.some((s) => areDesignatedPartners(s, c))
+  );
+  const locked = lockedPartners.slice(0, neededCount);
+  const remNeed = neededCount - locked.length;
+  if (remNeed <= 0) return locked;
+
+  const lockedIds = new Set(locked.map((p) => p.id));
+  const restCandidates = candidates.filter((c) => !lockedIds.has(c.id));
+  if (restCandidates.length <= remNeed) {
+    return [...locked, ...restCandidates];
+  }
+
+  // Fair pool: same lowest gamesPlayed/assignment band (candidates is already sorted by effective assigned count)
+  const poolLimit = Math.min(restCandidates.length, Math.max(remNeed + 6, 10));
+  const fairPool = restCandidates.slice(0, poolLimit);
+
+  const drawOnce = (): Player[] => {
+    let drawn: Player[];
+    if (avoidConsecutiveRests && fairPool.length > remNeed) {
+      const restSorted = [...fairPool].sort(
+        (a, b) => (b.consecutiveRestRounds || 0) - (a.consecutiveRestRounds || 0)
+      );
+      const cutoffRest = restSorted[remNeed - 1]?.consecutiveRestRounds || 0;
+      const mustRest = fairPool
+        .filter((p) => (p.consecutiveRestRounds || 0) > cutoffRest)
+        .slice(0, remNeed);
+      const mustIds = new Set(mustRest.map((p) => p.id));
+      const boundary = fairPool.filter(
+        (p) => !mustIds.has(p.id) && (p.consecutiveRestRounds || 0) === cutoffRest
+      );
+      drawn = [...mustRest, ...shuffleArray(boundary).slice(0, Math.max(0, remNeed - mustRest.length))];
+    } else {
+      drawn = shuffleArray(fairPool).slice(0, remNeed);
+    }
+    return [...locked, ...drawn];
+  };
+
+  if (!avoidDuplicatePartners) {
+    return drawOnce();
+  }
+
+  const evalDupCost = (picked: Player[]): number => {
+    const four = [...selected, ...picked];
+    if (four.length < 4) {
+      let cost = 0;
+      for (const s of selected) {
+        for (const p of picked) {
+          cost += getPairPenalty(s, p, true) + (s.opponentHistory?.[p.id] || 0) * 1500;
+        }
+      }
+      return cost - getSameCourtPartnerBonus(four);
+    }
+    const m = four.filter((p) => p.gender === 'M');
+    const f = four.filter((p) => p.gender === 'F');
+    const bal =
+      isMixed && m.length === 2 && f.length === 2
+        ? balanceMixedDoublesFour(m[0], m[1], f[0], f[1], true, 'random')
+        : balanceDoublesFour(four[0], four[1], four[2], four[3], true, 'random');
+    return (
+      getPairPenalty(bal.teamA[0], bal.teamA[1], true) +
+      getPairPenalty(bal.teamB[0], bal.teamB[1], true) +
+      getOpponentPenalty(bal.teamA, bal.teamB, true) +
+      getMatchOverlapPenalty(four, true) -
+      getSameCourtPartnerBonus(four)
+    );
+  };
+
+  let best = drawOnce();
+  let bestCost = evalDupCost(best);
+  const trials = Math.min(24, fairPool.length * 4);
+  for (let t = 0; t < trials; t++) {
+    if (bestCost <= 0) break;
+    const cand = drawOnce();
+    const cost = evalDupCost(cand);
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+/**
  * 1명, 2명, 또는 3명의 선수가 선택되었을 때, 남복(4남), 여복(4여), 또는 정규 혼합복식(2남 2여)으로
  * 성비를 완벽하게 맞춰서 4명을 완성하는 헬퍼 함수.
  * 3:1 비율(3남1여 / 3여1남)을 엄격히 방지하고, 클럽 내 가용 선수가 극단적으로 부족한 비상 상황을 제외하고는
@@ -5445,29 +7018,43 @@ export function fillSelectedPlayersToBalancedFour(
   playerAssignedCount?: Record<string, number>,
   mode: MatchmakingMode = 'balanced',
   avoidDuplicatePartners: boolean = true,
-  avoidConsecutiveRests: boolean = true
+  avoidConsecutiveRests: boolean = true,
+  genderPriority: GenderPriority = 'none'
 ): {
   finalFour: Player[];
   chosenAddedIds: string[];
 } {
+  const selectedExcludedPairs = getExcludedPairsInGroup(selected);
+  if (selectedExcludedPairs.length > 0) {
+    throw new Error(
+      `매칭 차단으로 설정된 회원(${formatExcludedPairsMessage(selectedExcludedPairs)})은 같은 코트에 배정할 수 없습니다.\n전체 회원 관리의 매칭 차단에서 해제 후 이용해 주세요.`
+    );
+  }
+
   if (selected.length >= 4) {
     let finalFour = [...selected.slice(0, 4)];
     const m = selected.filter((p) => p.gender === 'M');
     const f = selected.filter((p) => p.gender === 'F');
 
-    if (mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       if (m.length >= 4) {
         finalFour = m.slice(0, 4);
       } else if (f.length >= 4) {
         finalFour = f.slice(0, 4);
       } else {
         throw new Error(
-          '복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성이 혼합된 조는 생성할 수 없습니다.'
+          '복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성이 혼합된 조는 생성할 수 없습니다.'
         );
       }
       return { finalFour, chosenAddedIds: [] };
-    } else if (mode === 'mixed_preference' && m.length >= 2 && f.length >= 2) {
-      finalFour = [...m.slice(0, 2), ...f.slice(0, 2)];
+    } else if (genderPriority === 'mixed_first') {
+      if (m.length >= 2 && f.length >= 2) {
+        finalFour = [...m.slice(0, 2), ...f.slice(0, 2)];
+        return { finalFour, chosenAddedIds: [] };
+      }
+      throw new Error(
+        '혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. 남녀 2명씩 선택해 주세요.'
+      );
     } else if (m.length >= 4) {
       finalFour = m.slice(0, 4);
     } else if (f.length >= 4) {
@@ -5485,11 +7072,17 @@ export function fillSelectedPlayersToBalancedFour(
   const effectiveMap = computeEffectiveAssignedMap(allRelevant, playerAssignedCount);
 
   // Sort candidates by:
+  // 0) Strictly exclude anyone who has a match-exclusion relationship with any selected player
   // 1) Is partner of one of the selected players?
   // 2) Least effective assigned / games played (preventing latecomer equalization)
   // 3) Most consecutive rest rounds (if avoidConsecutiveRests is true) & registration timestamp
   const sortedCandidates = availableCandidates
-    .filter((p) => !selectedIds.has(p.id) && isPlayerEligibleForMatchmaking(p))
+    .filter(
+      (p) =>
+        !selectedIds.has(p.id) &&
+        isPlayerEligibleForMatchmaking(p) &&
+        !selected.some((s) => arePlayersExcludedFromSameCourt(s, p))
+    )
     .sort((a, b) => {
       const aIsPartner =
         partnerIdSet.has(a.id) || selected.some((s) => areDesignatedPartners(s, a)) ? 1 : 0;
@@ -5521,56 +7114,131 @@ export function fillSelectedPlayersToBalancedFour(
   const mAvail = sortedCandidates.filter((p) => p.gender === 'M');
   const fAvail = sortedCandidates.filter((p) => p.gender === 'F');
 
+  const pickSupplementary = (
+    baseSelected: Player[],
+    genderPool: Player[],
+    needed: number,
+    isMixed: boolean
+  ): Player[] => {
+    if (needed <= 0) return [];
+    if (mode === 'random') {
+      return pickRandomSupplementaryCandidates(
+        baseSelected,
+        genderPool,
+        needed,
+        isMixed,
+        avoidDuplicatePartners,
+        avoidConsecutiveRests
+      );
+    }
+    return pickBestSupplementaryCandidates(
+      baseSelected,
+      genderPool,
+      needed,
+      isMixed,
+      avoidDuplicatePartners,
+      avoidConsecutiveRests,
+      mode
+    );
+  };
+
+  const pickMixedPair = (
+    baseM: Player[],
+    baseF: Player[],
+    needM: number,
+    needF: number
+  ): Player[] => {
+    // 1M + 1F selected -> need 1M + 1F: jointly optimize both slots
+    if (needM === 1 && needF === 1 && baseM.length === 1 && baseF.length === 1) {
+      if (mode === 'random') {
+        const pickedM = pickRandomSupplementaryCandidates(
+          [...baseM, ...baseF],
+          mAvail,
+          1,
+          true,
+          avoidDuplicatePartners,
+          avoidConsecutiveRests
+        );
+        const pickedF = pickRandomSupplementaryCandidates(
+          [...baseM, ...baseF, ...pickedM],
+          fAvail,
+          1,
+          true,
+          avoidDuplicatePartners,
+          avoidConsecutiveRests
+        );
+        return [...pickedM, ...pickedF];
+      }
+      const limit = mode === 'skill_first' ? 10 : 6;
+      const poolM = mAvail.slice(0, Math.min(limit, mAvail.length));
+      const poolF = fAvail.slice(0, Math.min(limit, fAvail.length));
+      const topRestM = avoidConsecutiveRests ? poolM[0].consecutiveRestRounds || 0 : 0;
+      const topRestF = avoidConsecutiveRests ? poolF[0].consecutiveRestRounds || 0 : 0;
+      let bestPair = [poolM[0], poolF[0]];
+      let bestScore = Infinity;
+      for (let j = 0; j < poolM.length; j++) {
+        for (let k = 0; k < poolF.length; k++) {
+          const curM = [baseM[0], poolM[j]];
+          const curF = [baseF[0], poolF[k]];
+          const four = [...curM, ...curF];
+          const bal = balanceMixedDoublesFour(curM[0], curM[1], curF[0], curF[1], avoidDuplicatePartners, mode);
+          const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+          const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+          const diff = Math.abs(sA - sB);
+          const penalty =
+            getPairPenalty(bal.teamA[0], bal.teamA[1], avoidDuplicatePartners) +
+            getPairPenalty(bal.teamB[0], bal.teamB[1], avoidDuplicatePartners) +
+            getOpponentPenalty(bal.teamA, bal.teamB, avoidDuplicatePartners) +
+            getMatchOverlapPenalty(four, avoidDuplicatePartners) -
+            getSameCourtPartnerBonus(four);
+          const restPen = avoidConsecutiveRests
+            ? (Math.max(0, topRestM - (poolM[j].consecutiveRestRounds || 0)) +
+                Math.max(0, topRestF - (poolF[k].consecutiveRestRounds || 0))) *
+              150000
+            : 0;
+          const spreadPen = mode === 'skill_first' ? getSkillFirstTierPenalty(four) : 0;
+          const score = spreadPen + diff * 1000 + (j + k) * 5 + penalty + restPen;
+          if (score < bestScore) {
+            bestScore = score;
+            bestPair = [poolM[j], poolF[k]];
+          }
+        }
+      }
+      return bestPair;
+    }
+
+    // 1M+2F -> need 1M, or 2M+1F -> need 1F
+    if (needM === 1 && needF === 0) {
+      return pickSupplementary([...baseM, ...baseF], mAvail, 1, true);
+    }
+    if (needM === 0 && needF === 1) {
+      return pickSupplementary([...baseM, ...baseF], fAvail, 1, true);
+    }
+
+    // 1M -> need 1M+2F, or 2M -> need 2F, or 1F -> need 2M+1F, or 2F -> need 2M
+    if (baseM.length > 0 && baseF.length === 0) {
+      const pickedM = needM > 0 ? pickSupplementary(baseM, mAvail, needM, false) : [];
+      const pickedF = pickSupplementary([...baseM, ...pickedM], fAvail, needF, true);
+      return [...pickedM, ...pickedF];
+    }
+    const pickedF = needF > 0 ? pickSupplementary(baseF, fAvail, needF, false) : [];
+    const pickedM = pickSupplementary([...baseF, ...pickedF], mAvail, needM, true);
+    return [...pickedM, ...pickedF];
+  };
+
   let chosenAdded: Player[] | null = null;
 
   // Case 1: Both genders are present among selected players (e.g. 1M+1F, 1M+2F, 2M+1F)
   if (mSel.length > 0 && fSel.length > 0) {
-    if (mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       throw new Error(
-        '복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성을 함께 선택할 수 없습니다.'
+        '복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성을 함께 선택할 수 없습니다.'
       );
     }
     const needM = 2 - mSel.length;
     const needF = 2 - fSel.length;
     if (needM >= 0 && needF >= 0 && mAvail.length >= needM && fAvail.length >= needF) {
-      if (mode === 'balanced' && needM === 1 && needF === 1 && mAvail.length > 1 && fAvail.length > 1) {
-        const poolM = mAvail.slice(0, Math.min(5, mAvail.length));
-        const poolF = fAvail.slice(0, Math.min(5, fAvail.length));
-        const topRestM = avoidConsecutiveRests ? poolM[0].consecutiveRestRounds || 0 : 0;
-        const topRestF = avoidConsecutiveRests ? poolF[0].consecutiveRestRounds || 0 : 0;
-        let bestPair = [poolM[0], poolF[0]];
-        let bestScore = Infinity;
-        for (let j = 0; j < poolM.length; j++) {
-          for (let k = 0; k < poolF.length; k++) {
-            const curM = [mSel[0], poolM[j]];
-            const curF = [fSel[0], poolF[k]];
-            const four = [...curM, ...curF];
-            const bal = balanceMixedDoublesFour(curM[0], curM[1], curF[0], curF[1], avoidDuplicatePartners, 'balanced');
-            const sA = (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
-            const sB = (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
-            const diff = Math.abs(sA - sB);
-            const penalty =
-              getPairPenalty(bal.teamA[0], bal.teamA[1], avoidDuplicatePartners) +
-              getPairPenalty(bal.teamB[0], bal.teamB[1], avoidDuplicatePartners) +
-              getOpponentPenalty(bal.teamA, bal.teamB, avoidDuplicatePartners) +
-              getMatchOverlapPenalty(four, avoidDuplicatePartners) -
-              getSameCourtPartnerBonus(four);
-            const restPen = avoidConsecutiveRests
-              ? (Math.max(0, topRestM - (poolM[j].consecutiveRestRounds || 0)) +
-                  Math.max(0, topRestF - (poolF[k].consecutiveRestRounds || 0))) *
-                150000
-              : 0;
-            const score = diff * 1000 + (j + k) * 5 + penalty + restPen;
-            if (score < bestScore) {
-              bestScore = score;
-              bestPair = [poolM[j], poolF[k]];
-            }
-          }
-        }
-        chosenAdded = bestPair;
-      } else {
-        chosenAdded = [...mAvail.slice(0, needM), ...fAvail.slice(0, needF)];
-      }
+      chosenAdded = pickMixedPair(mSel, fSel, needM, needF);
     }
   }
 
@@ -5586,37 +7254,42 @@ export function fillSelectedPlayersToBalancedFour(
       fAvail.some((f) => areDesignatedPartners(m, f))
     );
 
-    if (mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       if (canMakeMD) {
-        chosenAdded = pickBestSupplementaryCandidates(
-          selected,
-          mAvail,
-          needMForMD,
-          false,
-          avoidDuplicatePartners,
-          avoidConsecutiveRests
-        );
+        chosenAdded = pickSupplementary(selected, mAvail, needMForMD, false);
       } else {
         throw new Error(`남복을 완성하기 위한 남성 대기 인원이 부족합니다. (남성 ${needMForMD}명 필요)`);
       }
-    } else if ((mode === 'mixed_preference' || hasSelectedMaleWithFemalePartner) && canMakeMixed) {
-      // 혼복 우선 모드이거나 선택된 남성에게 여성 지정 파트너가 있을 때: 정규 혼복(2M + 2F) 최우선 편성
-      chosenAdded = [...mAvail.slice(0, needMForMixed), ...fAvail.slice(0, needFForMixed)];
-    } else if (canMakeMD) {
-      if (mode === 'balanced') {
-        chosenAdded = pickBestSupplementaryCandidates(
-          selected,
-          mAvail,
-          needMForMD,
-          false,
-          avoidDuplicatePartners,
-          avoidConsecutiveRests
+    } else if (genderPriority === 'mixed_first') {
+      // 혼복우선: 정규 혼복(2남 2여) 전용 편성 (남복 불가)
+      if (mSel.length > 2) {
+        throw new Error(
+          '혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. 남성은 최대 2명까지만 선택할 수 있습니다.'
         );
+      }
+      if (!canMakeMixed) {
+        throw new Error(
+          `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (대기 인원: 남 ${mAvail.length}명, 여 ${fAvail.length}명)`
+        );
+      }
+      chosenAdded = pickMixedPair(mSel, [], needMForMixed, needFForMixed);
+    } else if (hasSelectedMaleWithFemalePartner && canMakeMixed) {
+      // 선택된 남성에게 여성 지정 파트너가 있을 때: 정규 혼복(2M + 2F) 우선 편성
+      chosenAdded = pickMixedPair(mSel, [], needMForMixed, needFForMixed);
+    } else if (canMakeMD) {
+      const mdAdded = pickSupplementary(selected, mAvail, needMForMD, false);
+      if (mode === 'skill_first' && canMakeMixed && getFourTierSpread([...selected, ...mdAdded]) >= 2) {
+        // 남복으로 같은 급수 또는 ±1급수 구성이 불가하고 혼복으로 더 가까운 급수가 가능하면 혼복 우선
+        const xdAdded = pickMixedPair(mSel, [], needMForMixed, needFForMixed);
+        chosenAdded =
+          getFourTierSpread([...selected, ...xdAdded]) < getFourTierSpread([...selected, ...mdAdded])
+            ? xdAdded
+            : mdAdded;
       } else {
-        chosenAdded = mAvail.slice(0, needMForMD);
+        chosenAdded = mdAdded;
       }
     } else if (canMakeMixed) {
-      chosenAdded = [...mAvail.slice(0, needMForMixed), ...fAvail.slice(0, needFForMixed)];
+      chosenAdded = pickMixedPair(mSel, [], needMForMixed, needFForMixed);
     }
   }
 
@@ -5632,46 +7305,55 @@ export function fillSelectedPlayersToBalancedFour(
       mAvail.some((m) => areDesignatedPartners(f, m))
     );
 
-    if (mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       if (canMakeWD) {
-        chosenAdded = pickBestSupplementaryCandidates(
-          selected,
-          fAvail,
-          needFForWD,
-          false,
-          avoidDuplicatePartners,
-          avoidConsecutiveRests
-        );
+        chosenAdded = pickSupplementary(selected, fAvail, needFForWD, false);
       } else {
         throw new Error(`여복을 완성하기 위한 여성 대기 인원이 부족합니다. (여성 ${needFForWD}명 필요)`);
       }
-    } else if ((mode === 'mixed_preference' || hasSelectedFemaleWithMalePartner) && canMakeMixed) {
-      // 혼복 우선 모드이거나 선택된 여성에게 남성 지정 파트너가 있을 때: 정규 혼복(2M + 2F) 최우선 편성
-      chosenAdded = [...mAvail.slice(0, needMForMixed), ...fAvail.slice(0, needFForMixed)];
-    } else if (canMakeWD) {
-      if (mode === 'balanced') {
-        chosenAdded = pickBestSupplementaryCandidates(
-          selected,
-          fAvail,
-          needFForWD,
-          false,
-          avoidDuplicatePartners,
-          avoidConsecutiveRests
+    } else if (genderPriority === 'mixed_first') {
+      // 혼복우선: 정규 혼복(2남 2여) 전용 편성 (여복 불가)
+      if (fSel.length > 2) {
+        throw new Error(
+          '혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. 여성은 최대 2명까지만 선택할 수 있습니다.'
         );
+      }
+      if (!canMakeMixed) {
+        throw new Error(
+          `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (대기 인원: 남 ${mAvail.length}명, 여 ${fAvail.length}명)`
+        );
+      }
+      chosenAdded = pickMixedPair([], fSel, needMForMixed, needFForMixed);
+    } else if (hasSelectedFemaleWithMalePartner && canMakeMixed) {
+      // 선택된 여성에게 남성 지정 파트너가 있을 때: 정규 혼복(2M + 2F) 우선 편성
+      chosenAdded = pickMixedPair([], fSel, needMForMixed, needFForMixed);
+    } else if (canMakeWD) {
+      const wdAdded = pickSupplementary(selected, fAvail, needFForWD, false);
+      if (mode === 'skill_first' && canMakeMixed && getFourTierSpread([...selected, ...wdAdded]) >= 2) {
+        const xdAdded = pickMixedPair([], fSel, needMForMixed, needFForMixed);
+        chosenAdded =
+          getFourTierSpread([...selected, ...xdAdded]) < getFourTierSpread([...selected, ...wdAdded])
+            ? xdAdded
+            : wdAdded;
       } else {
-        chosenAdded = fAvail.slice(0, needFForWD);
+        chosenAdded = wdAdded;
       }
     } else if (canMakeMixed) {
-      chosenAdded = [...mAvail.slice(0, needMForMixed), ...fAvail.slice(0, needFForMixed)];
+      chosenAdded = pickMixedPair([], fSel, needMForMixed, needFForMixed);
     }
   }
 
-  // Emergency Fallback (Only if mathematically impossible to make 4M, 4F, or 2M+2F with available members):
-  if (mode !== 'doubles_only' && !chosenAdded && sortedCandidates.length >= 4 - selected.length) {
+  // Emergency Fallback (Only if mathematically impossible to make 4M, 4F, or 2M+2F with available members and no strict gender priority):
+  if (genderPriority === 'none' && !chosenAdded && sortedCandidates.length >= 4 - selected.length) {
     chosenAdded = sortedCandidates.slice(0, 4 - selected.length);
   }
 
   if (!chosenAdded || selected.length + chosenAdded.length < 4) {
+    if (genderPriority === 'mixed_first') {
+      throw new Error(
+        `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (대기 인원: 남 ${mAvail.length}명, 여 ${fAvail.length}명)`
+      );
+    }
     throw new Error(
       `선택한 선수(${selected.length}명)를 포함하여 복식 경기를 완성할 대기 인원이 부족합니다. (최소 4명 필요)`
     );
@@ -5741,9 +7423,10 @@ export function createDoublesMatchFromSelected(
     (p) => !selectedIds.has(p.id) && isPlayerEligibleForMatchmaking(p, activeCourtIds, existingQueuedMatches)
   );
 
+  const normalExistingQueue = existingQueuedMatches.filter((m) => !m.isSpecialMatch);
   const playerAssignedCount: Record<string, number> = {};
   [...selectedWithHistory, ...otherResting].forEach((p) => {
-    const inQueueCount = existingQueuedMatches.filter(
+    const inQueueCount = normalExistingQueue.filter(
       (m) =>
         m.teamA.player1Id === p.id ||
         m.teamA.player2Id === p.id ||
@@ -5753,14 +7436,30 @@ export function createDoublesMatchFromSelected(
     playerAssignedCount[p.id] = (p.gamesPlayed || 0) + inQueueCount;
   });
 
-  const { finalFour } = fillSelectedPlayersToBalancedFour(
+  const fillResult = fillSelectedPlayersToBalancedFour(
     selectedWithHistory,
     otherResting,
     playerAssignedCount,
     options.mode,
     options.avoidDuplicatePartners,
-    options.avoidConsecutiveRests
+    options.avoidConsecutiveRests,
+    getEffectiveGenderPriority(options)
   );
+  let finalFour = fillResult.finalFour;
+  if (hasExcludedPairInGroup(finalFour)) {
+    const repaired = findConflictFreeFourFromPool(
+      otherResting,
+      options,
+      undefined,
+      selectedWithHistory
+    );
+    if (!repaired) {
+      throw new Error(
+        '매칭 차단 설정으로 인해 선택한 선수들과 함께 같은 코트에 배정할 수 있는 대기 인원이 부족합니다.'
+      );
+    }
+    finalFour = repaired;
+  }
 
   // Create match from finalFour
   const males = finalFour.filter((p) => p.gender === 'M');
@@ -5900,11 +7599,27 @@ export function createQueuedMatchesFromSelectedPlayers(
     }
   }
 
-  // Track each player's total current assigned count:
+  if (selectedPlayers.length <= 4) {
+    const directConflicts = getExcludedPairsInGroup(selectedPlayers);
+    if (directConflicts.length > 0) {
+      throw new Error(
+        `매칭 차단으로 설정된 회원(${formatExcludedPairsMessage(directConflicts)})은 같은 코트에 배정할 수 없습니다.\n전체 회원 관리의 매칭 차단에서 해제 후 이용해 주세요.`
+      );
+    }
+  }
+
+  const normalExistingQueue = existingQueuedMatches.filter((m) => !m.isSpecialMatch);
+  const specialHoldIds = getSpecialMatchHoldPlayerIds(
+    allPlayers,
+    activeCourtPlayerIds,
+    existingQueuedMatches
+  );
+
+  // Track each player's total current assigned count (excluding special matches):
   const playerAssignedCount: Record<string, number> = {};
   playersWithHistory.forEach((p) => {
     const activeCourtCount = activeCourtPlayerIds.has(p.id) ? 1 : 0;
-    const inQueueCount = existingQueuedMatches.filter(
+    const inQueueCount = normalExistingQueue.filter(
       (m) =>
         m.teamA.player1Id === p.id ||
         m.teamA.player2Id === p.id ||
@@ -5921,7 +7636,7 @@ export function createQueuedMatchesFromSelectedPlayers(
     allPlayers
   );
 
-  const remainingCandidates = playersWithHistory
+  const rawRemainingCandidates = playersWithHistory
     .filter(
       (p) =>
         !selectedPlayerIds.includes(p.id) &&
@@ -5947,43 +7662,150 @@ export function createQueuedMatchesFromSelectedPlayers(
       return Math.random() - 0.5;
     });
 
+  // Protect special-match waiting players from being pulled as auto-fill whenever non-hold candidates can fill the remaining slots
+  const neededSupplementary =
+    selectedPlayers.length % 4 === 0 ? 0 : 4 - (selectedPlayers.length % 4);
+  const nonHoldRemaining = rawRemainingCandidates.filter((p) => !specialHoldIds.has(p.id));
+  const remainingCandidates =
+    nonHoldRemaining.length >= Math.max(1, neededSupplementary)
+      ? [
+          ...nonHoldRemaining,
+          ...rawRemainingCandidates.filter((p) => specialHoldIds.has(p.id)),
+        ]
+      : rawRemainingCandidates;
+
   const createdMatches: CourtMatch[] = [];
   const selectedPool = clusterPartners([...selectedPlayers]);
   let candidatePool = clusterPartners([...remainingCandidates]);
+  const preferNonHoldPool = (pool: Player[], needed: number) => {
+    const nonHold = pool.filter((p) => !specialHoldIds.has(p.id));
+    return nonHold.length >= needed ? nonHold : pool;
+  };
 
   const avoidDup = options?.avoidDuplicatePartners ?? true;
+  const avoidRest = options?.avoidConsecutiveRests ?? true;
   const currentMode = options?.mode ?? 'balanced';
+  const genderPriority = getEffectiveGenderPriority(options);
+
+  // Helper to select an optimal 4-player group from selectedPool (> 4 players)
+  // honoring options.mode (random / balanced / skill_first) & avoidDuplicatePartners
+  const buildFlatMaps = (pool: Player[]) => {
+    const flatMap: Record<string, number> = {};
+    pool.forEach((p) => {
+      flatMap[p.id] = 0;
+    });
+    return flatMap;
+  };
+
+  const pickSameGenderFourFromSelected = (genderPool: Player[]) => {
+    const flatMap = buildFlatMaps(genderPool);
+    if (currentMode === 'skill_first') {
+      return selectSkillFirstFourCandidates(
+        genderPool,
+        avoidDup,
+        flatMap,
+        flatMap,
+        genderPool,
+        false
+      );
+    }
+    if (currentMode === 'balanced') {
+      return selectBalancedFourCandidates(
+        genderPool,
+        avoidDup,
+        flatMap,
+        flatMap,
+        genderPool,
+        false
+      );
+    }
+    return selectRandomFourSameGender(
+      genderPool,
+      avoidDup,
+      flatMap,
+      flatMap,
+      genderPool,
+      false
+    );
+  };
+
+  const pickMixedFourFromSelected = (mPool: Player[], fPool: Player[]) => {
+    const combined = [...mPool, ...fPool];
+    const flatMap = buildFlatMaps(combined);
+    if (currentMode === 'skill_first') {
+      return selectSkillFirstMixedCandidates(
+        mPool,
+        fPool,
+        avoidDup,
+        flatMap,
+        flatMap,
+        combined,
+        false
+      );
+    }
+    if (currentMode === 'balanced') {
+      return selectBalancedMixedCandidates(
+        mPool,
+        fPool,
+        avoidDup,
+        flatMap,
+        flatMap,
+        combined,
+        false
+      );
+    }
+    return selectRandomFourMixedGender(
+      mPool,
+      fPool,
+      avoidDup,
+      flatMap,
+      flatMap,
+      combined,
+      false
+    );
+  };
+
+  const removeChosenFromSelectedPool = (chosen: Player[]) => {
+    const chosenIds = new Set(chosen.map((p) => p.id));
+    for (let i = selectedPool.length - 1; i >= 0; i--) {
+      if (chosenIds.has(selectedPool[i].id)) {
+        selectedPool.splice(i, 1);
+      }
+    }
+  };
 
   while (selectedPool.length > 0) {
     const currentGroup: Player[] = [];
 
-    if (currentMode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       const availM = clusterPartners(selectedPool.filter((p) => p.gender === 'M'));
       const availF = clusterPartners(selectedPool.filter((p) => p.gender === 'F'));
-      if (availM.length > 0) {
+      if (availM.length >= 4) {
+        const res = pickSameGenderFourFromSelected(availM);
+        currentGroup.push(...res.chosen);
+        removeChosenFromSelectedPool(res.chosen);
+      } else if (availF.length >= 4) {
+        const res = pickSameGenderFourFromSelected(availF);
+        currentGroup.push(...res.chosen);
+        removeChosenFromSelectedPool(res.chosen);
+      } else if (availM.length > 0) {
         const takeM = availM.slice(0, 4);
         currentGroup.push(...takeM);
-        const chosenIds = new Set(takeM.map((p) => p.id));
-        for (let i = selectedPool.length - 1; i >= 0; i--) {
-          if (chosenIds.has(selectedPool[i].id)) {
-            selectedPool.splice(i, 1);
-          }
-        }
+        removeChosenFromSelectedPool(takeM);
       } else if (availF.length > 0) {
         const takeF = availF.slice(0, 4);
         currentGroup.push(...takeF);
-        const chosenIds = new Set(takeF.map((p) => p.id));
-        for (let i = selectedPool.length - 1; i >= 0; i--) {
-          if (chosenIds.has(selectedPool[i].id)) {
-            selectedPool.splice(i, 1);
-          }
-        }
+        removeChosenFromSelectedPool(takeF);
       }
-    } else if (currentMode === 'mixed_preference') {
+    } else if (genderPriority === 'mixed_first') {
+      // 혼복우선: 각 매치에 최대 남 2명 + 여 2명까지만 묶어 정규 혼복(2M + 2F) 전용으로 편성
       const availM = selectedPool.filter((p) => p.gender === 'M');
       const availF = selectedPool.filter((p) => p.gender === 'F');
       if (availM.length >= 2 && availF.length >= 2) {
-        // 혼복 우선 모드: 선택된 인원 중 파트너 쌍을 우선 포함하여 2M + 2F 추출
+        const res = pickMixedFourFromSelected(availM, availF);
+        currentGroup.push(...res.chosen);
+        removeChosenFromSelectedPool(res.chosen);
+      } else {
         const chosenM: Player[] = [];
         const chosenF: Player[] = [];
         for (const m of availM) {
@@ -6002,12 +7824,68 @@ export function createQueuedMatchesFromSelectedPlayers(
           if (chosenF.length < 2 && !chosenF.some((cf) => cf.id === f.id)) chosenF.push(f);
         }
         currentGroup.push(...chosenM, ...chosenF);
-        const chosenIds = new Set(currentGroup.map((p) => p.id));
-        for (let i = selectedPool.length - 1; i >= 0; i--) {
-          if (chosenIds.has(selectedPool[i].id)) {
-            selectedPool.splice(i, 1);
-          }
-        }
+        removeChosenFromSelectedPool(currentGroup);
+      }
+    } else if (selectedPool.length > 4) {
+      // 5명 이상 선택한 경우에도 설정된 복식 조 편성 방식(random/balanced/skill_first) 및 중복 방지 옵션 연동
+      const availM = clusterPartners(selectedPool.filter((p) => p.gender === 'M'));
+      const availF = clusterPartners(selectedPool.filter((p) => p.gender === 'F'));
+      const candidatesForType: { chosen: Player[]; cost: number }[] = [];
+
+      const evalTypeOption = (
+        ev: { chosen: Player[]; teamA: [Player, Player]; teamB: [Player, Player] },
+        remM: number,
+        remF: number
+      ) => {
+        const sA = (TIER_SCORES[ev.teamA[0].tier] || 1) + (TIER_SCORES[ev.teamA[1].tier] || 1);
+        const sB = (TIER_SCORES[ev.teamB[0].tier] || 1) + (TIER_SCORES[ev.teamB[1].tier] || 1);
+        const diff = Math.abs(sA - sB);
+        const dupCost =
+          getMatchOverlapPenalty(ev.chosen, avoidDup) +
+          getPairPenalty(ev.teamA[0], ev.teamA[1], avoidDup) +
+          getPairPenalty(ev.teamB[0], ev.teamB[1], avoidDup) +
+          getOpponentPenalty(ev.teamA, ev.teamB, avoidDup) -
+          getSameCourtPartnerBonus(ev.chosen);
+        const exclCost = hasExcludedPairInGroup(ev.chosen) ? 5000000 : 0;
+        const remainderPenalty =
+          remM + remF >= 4 && ((remM % 2 !== 0 && remF > 0) || (remF % 2 !== 0 && remM > 0))
+            ? 25000
+            : 0;
+        const modeCost =
+          currentMode === 'skill_first'
+            ? getSkillFirstTierPenalty(ev.chosen) + diff * 1500
+            : currentMode === 'balanced'
+            ? diff * 2500
+            : (Math.random() - 0.5) * 4000;
+        return modeCost + dupCost + exclCost + remainderPenalty;
+      };
+
+      if (availM.length >= 4) {
+        const mdEval = pickSameGenderFourFromSelected(availM);
+        candidatesForType.push({
+          chosen: mdEval.chosen,
+          cost: evalTypeOption(mdEval, availM.length - 4, availF.length),
+        });
+      }
+      if (availF.length >= 4) {
+        const wdEval = pickSameGenderFourFromSelected(availF);
+        candidatesForType.push({
+          chosen: wdEval.chosen,
+          cost: evalTypeOption(wdEval, availM.length, availF.length - 4),
+        });
+      }
+      if (availM.length >= 2 && availF.length >= 2) {
+        const xdEval = pickMixedFourFromSelected(availM, availF);
+        candidatesForType.push({
+          chosen: xdEval.chosen,
+          cost: evalTypeOption(xdEval, availM.length - 2, availF.length - 2) + (currentMode === 'skill_first' ? 0 : 1200),
+        });
+      }
+
+      if (candidatesForType.length > 0) {
+        candidatesForType.sort((a, b) => a.cost - b.cost);
+        currentGroup.push(...candidatesForType[0].chosen);
+        removeChosenFromSelectedPool(candidatesForType[0].chosen);
       }
     }
 
@@ -6029,21 +7907,46 @@ export function createQueuedMatchesFromSelectedPlayers(
     if (currentGroup.length === 4) {
       const m = currentGroup.filter((p) => p.gender === 'M');
       const f = currentGroup.filter((p) => p.gender === 'F');
-      if (currentMode === 'doubles_only' && m.length !== 4 && f.length !== 4) {
+      if (genderPriority === 'same_gender_first' && m.length !== 4 && f.length !== 4) {
         throw new Error(
-          '복식 우선 모드에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성이 혼합된 조는 생성할 수 없습니다.'
+          '복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. 남성과 여성이 혼합된 조는 생성할 수 없습니다.'
+        );
+      }
+      if (genderPriority === 'mixed_first' && (m.length !== 2 || f.length !== 2)) {
+        throw new Error(
+          '혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. 남녀 2명씩 선택해 주세요.'
         );
       }
       finalFour = currentGroup;
     } else {
-      const balanced = fillSelectedPlayersToBalancedFour(
-        currentGroup,
-        candidatePool,
-        playerAssignedCount,
-        currentMode,
-        avoidDup,
-        options?.avoidConsecutiveRests ?? true
-      );
+      const needed = 4 - currentGroup.length;
+      const primaryPool = preferNonHoldPool(candidatePool, needed);
+      let balanced: { finalFour: Player[]; chosenAddedIds: string[] };
+      try {
+        balanced = fillSelectedPlayersToBalancedFour(
+          currentGroup,
+          primaryPool,
+          playerAssignedCount,
+          currentMode,
+          avoidDup,
+          avoidRest,
+          genderPriority
+        );
+      } catch (primaryErr) {
+        if (primaryPool.length < candidatePool.length) {
+          balanced = fillSelectedPlayersToBalancedFour(
+            currentGroup,
+            candidatePool,
+            playerAssignedCount,
+            currentMode,
+            avoidDup,
+            avoidRest,
+            genderPriority
+          );
+        } else {
+          throw primaryErr;
+        }
+      }
       finalFour = balanced.finalFour;
       const chosenAddedSet = new Set(balanced.chosenAddedIds);
       candidatePool = candidatePool.filter((p) => !chosenAddedSet.has(p.id));
@@ -6115,7 +8018,24 @@ export function createQueuedMatchesFromSelectedPlayers(
     updateInMemoryMatchHistory(playersWithHistory, teamAPlayers, teamBPlayers);
   }
 
-  return createdMatches;
+  const verifiedMatches = enforceMatchExclusionOnMatchBatch(
+    createdMatches,
+    [...selectedPlayers, ...remainingCandidates],
+    options || {
+      mode: currentMode,
+      genderPriority,
+      courtCount: 2,
+      avoidConsecutiveRests: true,
+      avoidDuplicatePartners: avoidDup,
+    }
+  );
+  if (verifiedMatches.length === 0 && createdMatches.length > 0) {
+    throw new Error(
+      '매칭 차단 설정으로 인해 선택한 선수들로 같은 코트에 배정 가능한 경기를 구성할 수 없습니다.'
+    );
+  }
+
+  return verifiedMatches;
 }
 
 /**
@@ -6313,7 +8233,18 @@ export function generateSpecificTypeQueuedMatch(
       throw new Error(`남복 생성을 위해서는 참가 중인 남성 선수가 최소 4명 필요합니다. (현재 ${males.length}명)`);
     }
     matchTitle = '남복';
-    if (options.mode === 'balanced' || options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
+    if (options.mode === 'skill_first') {
+      const skillRes = selectSkillFirstFourCandidates(
+        males,
+        options.avoidDuplicatePartners,
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
+      teamAPlayers = skillRes.teamA;
+      teamBPlayers = skillRes.teamB;
+    } else if (options.mode === 'balanced') {
       const balanced = selectBalancedFourCandidates(
         males,
         options.avoidDuplicatePartners,
@@ -6341,7 +8272,18 @@ export function generateSpecificTypeQueuedMatch(
       throw new Error(`여복 생성을 위해서는 참가 중인 여성 선수가 최소 4명 필요합니다. (현재 ${females.length}명)`);
     }
     matchTitle = '여복';
-    if (options.mode === 'balanced' || options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
+    if (options.mode === 'skill_first') {
+      const skillRes = selectSkillFirstFourCandidates(
+        females,
+        options.avoidDuplicatePartners,
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
+      );
+      teamAPlayers = skillRes.teamA;
+      teamBPlayers = skillRes.teamB;
+    } else if (options.mode === 'balanced') {
       const balanced = selectBalancedFourCandidates(
         females,
         options.avoidDuplicatePartners,
@@ -6368,7 +8310,19 @@ export function generateSpecificTypeQueuedMatch(
     // XD (혼복) - 수동 '혼복 생성' 버튼 클릭 시 모든 복식 조 편성 방식에서 작동 보장
     if (males.length >= 2 && females.length >= 2) {
       matchTitle = '혼복';
-      if (options.mode === 'balanced' || options.mode === 'mixed_preference' || options.mode === 'doubles_only') {
+      if (options.mode === 'skill_first') {
+        const skillRes = selectSkillFirstMixedCandidates(
+          males,
+          females,
+          options.avoidDuplicatePartners,
+          effectiveAssignedCount,
+          playerAssignedCount,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        teamAPlayers = skillRes.teamA;
+        teamBPlayers = skillRes.teamB;
+      } else if (options.mode === 'balanced') {
         const balanced = selectBalancedMixedCandidates(
           males,
           females,
@@ -6394,29 +8348,31 @@ export function generateSpecificTypeQueuedMatch(
         teamBPlayers = randomRes.teamB;
       }
     } else if (options.mode === 'random' && males.length >= 3 && females.length >= 1) {
-      const selMales = males.slice(0, 3);
-      const female = females[0];
       matchTitle = '혼복(3:1)';
-      const balanced = balanceThreeAndOne(
-        female,
-        [selMales[0], selMales[1], selMales[2]],
+      const x3mRes = selectRandomThreeAndOne(
+        males,
+        females,
         options.avoidDuplicatePartners,
-        options.mode
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
       );
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
+      teamAPlayers = x3mRes.teamA;
+      teamBPlayers = x3mRes.teamB;
     } else if (options.mode === 'random' && females.length >= 3 && males.length >= 1) {
-      const selFemales = females.slice(0, 3);
-      const male = males[0];
       matchTitle = '혼복(3:1)';
-      const balanced = balanceThreeAndOne(
-        male,
-        [selFemales[0], selFemales[1], selFemales[2]],
+      const x3fRes = selectRandomThreeAndOne(
+        females,
+        males,
         options.avoidDuplicatePartners,
-        options.mode
+        effectiveAssignedCount,
+        playerAssignedCount,
+        allPlayers,
+        options.avoidConsecutiveRests
       );
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
+      teamAPlayers = x3fRes.teamA;
+      teamBPlayers = x3fRes.teamB;
     } else {
       throw new Error(
         `혼복 생성을 위한 인원이 부족합니다. (남성 2명, 여성 2명 이상 필요${
@@ -6426,9 +8382,7 @@ export function generateSpecificTypeQueuedMatch(
     }
   }
 
-  recordFormedMatchTierPattern([...teamAPlayers, ...teamBPlayers]);
-
-  return {
+  const rawSpecificMatch: CourtMatch = {
     id: generateId(),
     courtNumber: 0,
     round: 1,
@@ -6446,6 +8400,30 @@ export function generateSpecificTypeQueuedMatch(
     title: matchTitle,
     startedAt: Date.now(),
   };
+
+  const verifiedSpecific = hasExcludedPairInGroup([...teamAPlayers, ...teamBPlayers])
+    ? enforceMatchExclusionOnSingleMatch(rawSpecificMatch, sortedAllCandidates, options, matchType)
+    : rawSpecificMatch;
+
+  if (!verifiedSpecific) {
+    throw new Error(
+      '매칭 차단 설정으로 인해 선택한 경기 유형에 배정 가능한 조합을 생성할 수 없습니다.'
+    );
+  }
+
+  const finalSpecificPlayers = [
+    verifiedSpecific.teamA.player1Id,
+    verifiedSpecific.teamA.player2Id,
+    verifiedSpecific.teamB.player1Id,
+    verifiedSpecific.teamB.player2Id,
+  ]
+    .map((id) => sortedAllCandidates.find((p) => p.id === id))
+    .filter((p): p is Player => Boolean(p));
+  if (finalSpecificPlayers.length === 4) {
+    recordFormedMatchTierPattern(finalSpecificPlayers);
+  }
+
+  return verifiedSpecific;
 }
 
 /**
@@ -6580,6 +8558,8 @@ export function generateQueueMatchesByArrivalOrder(
   let females = orderedAvailable
     .filter(({ player }) => player.gender === 'F')
     .sort((a, b) => a.sortRank - b.sortRank);
+  const initialMaleCount = males.length;
+  const initialFemaleCount = females.length;
 
   const newMatches: CourtMatch[] = [];
 
@@ -6590,22 +8570,28 @@ export function generateQueueMatchesByArrivalOrder(
       ? Math.min(maxMatchesToGenerate, totalPossibleMatches)
       : totalPossibleMatches;
 
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
+
   // 3. Ratio control: "배정 비율이 혼복보다 복식(남복/여복)의 배정 비율을 75% 정도로 해줘 혼복이 될 비율은 25% 인거야"
   // Target: Doubles (남복/여복) ~75%, Mixed Doubles (혼복) ~25%
   let doublesCount = 0;
   let mixedCount = 0;
   const targetMixedMatches =
-    options.mode === 'doubles_only'
+    genderPriority === 'same_gender_first'
       ? 0
-      : options.mode === 'mixed_preference'
+      : genderPriority === 'mixed_first'
       ? targetMatchCount
       : Math.max(
           targetMatchCount >= 2 ? 1 : 0,
           Math.round(targetMatchCount * 0.25)
         );
 
-  // Helper to pick N players strictly by arrival order while pulling in designated partners within a nearby window
-  // (or avoiding previous match overlap only when the top 4 actually overlap with the previous match)
+  // Helper to pick N players strictly by arrival order while honoring:
+  // - skill_first (동일/±1급수 최우선), balanced (심한 급수 불균형 시 동일 웨이브 내 미세 조정),
+  // - avoidDuplicatePartners (지정 파트너가 있어도 직전 중복 상대/4인 구성 방지),
+  // - designated partner pairing within the same arrival wave.
   const pickSameGenderWithPartner = (
     list: typeof males,
     count: number,
@@ -6617,40 +8603,43 @@ export function generateQueueMatchesByArrivalOrder(
 
     const topSlice = list.slice(0, count);
     const hasTopPartner = topSlice.some((item) => Boolean(item.player.partnerId));
-    const evaluateSameGenderFourDupCost = (fourPlayers: Player[]) => {
+    const evaluateSameGenderFour = (fourPlayers: Player[]) => {
       const bal = balanceDoublesFour(
         fourPlayers[0],
         fourPlayers[1],
         fourPlayers[2],
         fourPlayers[3],
-        true,
+        options.avoidDuplicatePartners,
         options.mode
       );
-      return Math.max(
-        0,
-        getMatchOverlapPenalty(fourPlayers, true) +
+      const teamAVal =
+        (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+      const teamBVal =
+        (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+      const teamDiff = Math.abs(teamAVal - teamBVal);
+      const rawDup = options.avoidDuplicatePartners
+        ? getMatchOverlapPenalty(fourPlayers, true) +
           getPairPenalty(bal.teamA[0], bal.teamA[1], true) +
           getPairPenalty(bal.teamB[0], bal.teamB[1], true) +
-          getOpponentPenalty(bal.teamA, bal.teamB, true) -
-          getSameCourtPartnerBonus(fourPlayers)
-      );
+          getOpponentPenalty(bal.teamA, bal.teamB, true)
+        : 0;
+      const partnerBonus = getSameCourtPartnerBonus(fourPlayers);
+      return {
+        teamDiff,
+        rawDup: Math.max(0, rawDup),
+        partnerBonus,
+      };
     };
 
-    const topOverlap =
-      options.avoidDuplicatePartners && count === 4
-        ? evaluateSameGenderFourDupCost(topSlice.map((x) => x.player))
-        : 0;
+    const topEval = count === 4 ? evaluateSameGenderFour(topSlice.map((x) => x.player)) : null;
+    const topOverlap = topEval ? topEval.rawDup : 0;
+    const baseRank = list[0].sortRank;
 
-    // 지정 파트너가 없고 이전 배정 경기와 중복도 없다면 참가순 그대로 상위 N명 즉시 반환
-    if (!hasTopPartner && topOverlap === 0) {
-      return topSlice;
-    }
-
-    if (options.avoidDuplicatePartners && count === 4 && topOverlap > 0 && !hasTopPartner) {
-      const baseRank = list[0].sortRank;
+    // 1. 실력 우선 모드: 동일 도착 시간대(Wave) 내에서는 같은 급수 → ±1급수 우선 조합 선발
+    if (options.mode === 'skill_first' && count === 4) {
       const sameWave = list
         .filter((item) => Math.abs(item.sortRank - baseRank) < 350)
-        .slice(0, Math.min(6, list.length));
+        .slice(0, Math.min(12, list.length));
       if (sameWave.length >= 4) {
         let bestItems = sameWave.slice(0, 4);
         let bestCost = Infinity;
@@ -6660,10 +8649,11 @@ export function generateQueueMatchesByArrivalOrder(
               for (let l = k + 1; l < sameWave.length; l++) {
                 const candItems = [sameWave[i], sameWave[j], sameWave[k], sameWave[l]];
                 const candPlayers = candItems.map((x) => x.player);
-                const overlap = evaluateSameGenderFourDupCost(candPlayers);
-                const rankCost = (i + j + k + l) * 3500;
-                const mustCost = i === 0 ? 0 : 25000;
-                const totalCost = overlap + rankCost + mustCost;
+                const spreadCost = getSkillFirstTierPenalty(candPlayers);
+                const ev = evaluateSameGenderFour(candPlayers);
+                const rankCost = (i + j + k + l) * 1500;
+                const totalCost =
+                  spreadCost + ev.teamDiff * 4000 + ev.rawDup - ev.partnerBonus + rankCost;
                 if (totalCost < bestCost) {
                   bestCost = totalCost;
                   bestItems = candItems;
@@ -6676,9 +8666,53 @@ export function generateQueueMatchesByArrivalOrder(
       }
     }
 
+    // 2. 중복 방지(지정 파트너가 있어도 파트너 동반은 유지하되 직전 중복 상대 회피) 또는 실력 밸런스 심한 불균형(diff >= 2) 보정
+    const needDupRefinement = Boolean(options.avoidDuplicatePartners && count === 4 && topOverlap > 0);
+    const needBalancedRefinement = Boolean(
+      options.mode === 'balanced' && count === 4 && topEval && topEval.teamDiff >= 2
+    );
+
+    if (needDupRefinement || needBalancedRefinement) {
+      const waveLimit = needDupRefinement ? 8 : 6;
+      const sameWave = list
+        .filter((item) => Math.abs(item.sortRank - baseRank) < 350)
+        .slice(0, Math.min(waveLimit, list.length));
+      if (sameWave.length >= 4) {
+        let bestItems = sameWave.slice(0, 4);
+        let bestCost = Infinity;
+        for (let i = 0; i < sameWave.length - 3; i++) {
+          for (let j = i + 1; j < sameWave.length - 2; j++) {
+            for (let k = j + 1; k < sameWave.length - 1; k++) {
+              for (let l = k + 1; l < sameWave.length; l++) {
+                const candItems = [sameWave[i], sameWave[j], sameWave[k], sameWave[l]];
+                const candPlayers = candItems.map((x) => x.player);
+                const ev = evaluateSameGenderFour(candPlayers);
+                const rankCost = (i + j + k + l) * (needDupRefinement ? 3500 : 4200);
+                const mustCost = i === 0 ? 0 : 25000;
+                const diffCost = options.mode === 'balanced' ? ev.teamDiff * 7000 : 0;
+                const totalCost = ev.rawDup - ev.partnerBonus + diffCost + rankCost + mustCost;
+                if (totalCost < bestCost) {
+                  bestCost = totalCost;
+                  bestItems = candItems;
+                }
+              }
+            }
+          }
+        }
+        return bestItems;
+      }
+    }
+
+    // 지정 파트너가 없고 이전 배정 경기와 중복도 없다면 참가순 그대로 상위 N명 즉시 반환
+    if (!hasTopPartner && topOverlap === 0) {
+      return topSlice;
+    }
+
     const picked: typeof males = [];
     const usedIds = new Set<string>();
-    const windowList = list.slice(0, Math.min(list.length, windowSize));
+    const windowList = list
+      .filter((item) => Math.abs(item.sortRank - baseRank) < 350)
+      .slice(0, Math.min(list.length, windowSize));
 
     for (const item of list) {
       if (picked.length >= count) break;
@@ -6691,7 +8725,7 @@ export function generateQueueMatchesByArrivalOrder(
           (cand) =>
             !usedIds.has(cand.player.id) &&
             areDesignatedPartners(item.player, cand.player) &&
-            Math.abs(cand.sortRank - item.sortRank) < 400
+            Math.abs(cand.sortRank - item.sortRank) < 350
         );
         if (partnerItem) {
           picked.push(partnerItem);
@@ -6718,7 +8752,7 @@ export function generateQueueMatchesByArrivalOrder(
     const validOptions: MatchCandidateOption[] = [];
 
     // Can we form MD (남복 4M)?
-    if (males.length >= 4) {
+    if (allowSameGender && males.length >= 4) {
       const top4M = pickSameGenderWithPartner(males, 4, 6);
       const hasPartnerPair = top4M.some((a) =>
         top4M.some((b) => a.player.id !== b.player.id && areDesignatedPartners(a.player, b.player))
@@ -6737,7 +8771,7 @@ export function generateQueueMatchesByArrivalOrder(
     }
 
     // Can we form WD (여복 4F)?
-    if (females.length >= 4) {
+    if (allowSameGender && females.length >= 4) {
       const top4F = pickSameGenderWithPartner(females, 4, 6);
       const hasPartnerPair = top4F.some((a) =>
         top4F.some((b) => a.player.id !== b.player.id && areDesignatedPartners(a.player, b.player))
@@ -6756,59 +8790,72 @@ export function generateQueueMatchesByArrivalOrder(
     }
 
     // Can we form XD (혼복 2M + 2F)?
-    if (options.mode !== 'doubles_only' && males.length >= 2 && females.length >= 2) {
+    if (allowMixed && males.length >= 2 && females.length >= 2) {
       let top2M = males.slice(0, 2);
       let top2F = females.slice(0, 2);
-      const windowM = males.slice(0, Math.min(6, males.length));
-      const windowF = females.slice(0, Math.min(6, females.length));
+      const baseMRank = males[0].sortRank;
+      const baseFRank = females[0].sortRank;
+      // 동일 도착/휴식 웨이브 내에서만 후보 윈도우 구성 (코트 진행중 선수나 후발 지각자가 대기자를 제치고 끌려오는 현상 원천 차단)
+      const sameWaveM = males
+        .filter((item) => Math.abs(item.sortRank - baseMRank) < 350)
+        .slice(0, Math.min(8, males.length));
+      const sameWaveF = females
+        .filter((item) => Math.abs(item.sortRank - baseFRank) < 350)
+        .slice(0, Math.min(8, females.length));
+      const windowM = sameWaveM.length >= 2 ? sameWaveM : males.slice(0, 2);
+      const windowF = sameWaveF.length >= 2 ? sameWaveF : females.slice(0, 2);
 
-      // 참가순 상위권 내에 혼복 지정 파트너 쌍(남+여)이 있으면 함께 묶어 선발
+      const evalMixedCandidate = (m1: Player, m2: Player, f1: Player, f2: Player) => {
+        const bal = balanceMixedDoublesFour(m1, m2, f1, f2, options.avoidDuplicatePartners, options.mode);
+        const four = [m1, m2, f1, f2];
+        const teamAVal =
+          (TIER_SCORES[bal.teamA[0].tier] || 1) + (TIER_SCORES[bal.teamA[1].tier] || 1);
+        const teamBVal =
+          (TIER_SCORES[bal.teamB[0].tier] || 1) + (TIER_SCORES[bal.teamB[1].tier] || 1);
+        const teamDiff = Math.abs(teamAVal - teamBVal);
+        const rawDup = options.avoidDuplicatePartners
+          ? getMatchOverlapPenalty(four, true) +
+            getPairPenalty(bal.teamA[0], bal.teamA[1], true) +
+            getPairPenalty(bal.teamB[0], bal.teamB[1], true) +
+            getOpponentPenalty(bal.teamA, bal.teamB, true)
+          : 0;
+        const partnerBonus = getSameCourtPartnerBonus(four);
+        return {
+          teamDiff,
+          rawDup: Math.max(0, rawDup),
+          partnerBonus,
+        };
+      };
+
+      // 참가순 상위권(동일 웨이브) 내에 혼복 지정 파트너 쌍(남+여)이 있는지 확인
       const mixedM = windowM.find((m) =>
         windowF.some(
           (f) =>
             areDesignatedPartners(m.player, f.player) &&
-            Math.abs(m.sortRank - f.sortRank) < 400
+            Math.abs(m.sortRank - f.sortRank) < 350
         )
       );
-      if (mixedM) {
-        const mixedF = windowF.find((f) => areDesignatedPartners(mixedM.player, f.player))!;
-        top2M = [mixedM, ...males.filter((m) => m.player.id !== mixedM.player.id).slice(0, 1)];
-        top2F = [mixedF, ...females.filter((f) => f.player.id !== mixedF.player.id).slice(0, 1)];
-      } else if (options.avoidDuplicatePartners && (windowM.length > 2 || windowF.length > 2)) {
-        const evalMixedDup = (m1: Player, m2: Player, f1: Player, f2: Player) => {
-          const bal = balanceMixedDoublesFour(m1, m2, f1, f2, true, options.mode);
-          const four = [m1, m2, f1, f2];
-          return Math.max(
-            0,
-            getMatchOverlapPenalty(four, true) +
-              getPairPenalty(bal.teamA[0], bal.teamA[1], true) +
-              getPairPenalty(bal.teamB[0], bal.teamB[1], true) +
-              getOpponentPenalty(bal.teamA, bal.teamB, true) -
-              getSameCourtPartnerBonus(four)
-          );
-        };
-        const topMixedOverlap = evalMixedDup(
-          top2M[0].player,
-          top2M[1].player,
-          top2F[0].player,
-          top2F[1].player
-        );
-        if (topMixedOverlap > 0) {
-          let bestM = top2M;
-          let bestF = top2F;
+
+      if (options.mode === 'skill_first') {
+        if (windowM.length >= 2 && windowF.length >= 2) {
+          let bestM = [windowM[0], windowM[1]];
+          let bestF = [windowF[0], windowF[1]];
           let bestCost = Infinity;
           for (let mi = 0; mi < windowM.length - 1; mi++) {
             for (let mj = mi + 1; mj < windowM.length; mj++) {
               for (let fi = 0; fi < windowF.length - 1; fi++) {
                 for (let fj = fi + 1; fj < windowF.length; fj++) {
-                  const overlap = evalMixedDup(
+                  const four = [windowM[mi].player, windowM[mj].player, windowF[fi].player, windowF[fj].player];
+                  const spreadCost = getSkillFirstTierPenalty(four);
+                  const ev = evalMixedCandidate(
                     windowM[mi].player,
                     windowM[mj].player,
                     windowF[fi].player,
                     windowF[fj].player
                   );
-                  const rankCost = (mi + mj + fi + fj) * 3500;
-                  const totalCost = overlap + rankCost;
+                  const rankCost = (mi + mj + fi + fj) * 1500;
+                  const totalCost =
+                    spreadCost + ev.teamDiff * 4000 + ev.rawDup - ev.partnerBonus + rankCost;
                   if (totalCost < bestCost) {
                     bestCost = totalCost;
                     bestM = [windowM[mi], windowM[mj]];
@@ -6820,6 +8867,51 @@ export function generateQueueMatchesByArrivalOrder(
           }
           top2M = bestM;
           top2F = bestF;
+        }
+      } else {
+        const topMixedEval = evalMixedCandidate(
+          top2M[0].player,
+          top2M[1].player,
+          top2F[0].player,
+          top2F[1].player
+        );
+        const needMixedDup = Boolean(options.avoidDuplicatePartners && topMixedEval.rawDup > 0);
+        const needMixedBal = Boolean(options.mode === 'balanced' && topMixedEval.teamDiff >= 2);
+
+        if ((needMixedDup || needMixedBal || Boolean(mixedM)) && (windowM.length > 2 || windowF.length > 2)) {
+          const searchM = windowM.slice(0, Math.min(6, windowM.length));
+          const searchF = windowF.slice(0, Math.min(6, windowF.length));
+          let bestM = top2M;
+          let bestF = top2F;
+          let bestCost = Infinity;
+          for (let mi = 0; mi < searchM.length - 1; mi++) {
+            for (let mj = mi + 1; mj < searchM.length; mj++) {
+              for (let fi = 0; fi < searchF.length - 1; fi++) {
+                for (let fj = fi + 1; fj < searchF.length; fj++) {
+                  const ev = evalMixedCandidate(
+                    searchM[mi].player,
+                    searchM[mj].player,
+                    searchF[fi].player,
+                    searchF[fj].player
+                  );
+                  const rankCost = (mi + mj + fi + fj) * (needMixedDup ? 3500 : 4200);
+                  const diffCost = options.mode === 'balanced' ? ev.teamDiff * 7000 : 0;
+                  const totalCost = ev.rawDup - ev.partnerBonus + diffCost + rankCost;
+                  if (totalCost < bestCost) {
+                    bestCost = totalCost;
+                    bestM = [searchM[mi], searchM[mj]];
+                    bestF = [searchF[fi], searchF[fj]];
+                  }
+                }
+              }
+            }
+          }
+          top2M = bestM;
+          top2F = bestF;
+        } else if (mixedM) {
+          const mixedF = windowF.find((f) => areDesignatedPartners(mixedM.player, f.player))!;
+          top2M = [mixedM, ...males.filter((m) => m.player.id !== mixedM.player.id).slice(0, 1)];
+          top2F = [mixedF, ...females.filter((f) => f.player.id !== mixedF.player.id).slice(0, 1)];
         }
       }
 
@@ -6861,9 +8953,9 @@ export function generateQueueMatchesByArrivalOrder(
     const xdOptionObj = validOptions.find((o) => o.type === 'XD');
 
     let preferMixed = false;
-    if (options.mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       preferMixed = false;
-    } else if (options.mode === 'mixed_preference') {
+    } else if (genderPriority === 'mixed_first') {
       preferMixed = hasMixedOption;
     } else if (!hasDoublesOption && hasMixedOption) {
       preferMixed = true;
@@ -6891,10 +8983,23 @@ export function generateQueueMatchesByArrivalOrder(
       const aIsMixed = a.type === 'XD';
       const bIsMixed = b.type === 'XD';
 
-      // 혼복 우선 모드일 때는 같은 시간대(지각 오프셋 단계) 내에서 혼복을 최우선 선택
-      if (options.mode === 'mixed_preference' && Math.abs(a.avgArrivalIndex - b.avgArrivalIndex) < 250) {
+      // 혼복우선 설정일 때는 같은 시간대(지각 오프셋 단계) 내에서 혼복을 최우선 선택
+      if (genderPriority === 'mixed_first' && Math.abs(a.avgArrivalIndex - b.avgArrivalIndex) < 250) {
         if (preferMixed && aIsMixed && !bIsMixed) return -1;
         if (preferMixed && !aIsMixed && bIsMixed) return 1;
+      }
+
+      // 실력 우선 모드일 때는 같은 시간대(지각 오프셋 단계) 내에서 같은 급수(spread 0) → ±1급수(spread 1) 조합 최우선 선택
+      if (options.mode === 'skill_first' && Math.abs(a.avgArrivalIndex - b.avgArrivalIndex) < 250) {
+        const aSpread = getFourTierSpread([
+          ...a.malesUsed.map((x) => x.player),
+          ...a.femalesUsed.map((x) => x.player),
+        ]);
+        const bSpread = getFourTierSpread([
+          ...b.malesUsed.map((x) => x.player),
+          ...b.femalesUsed.map((x) => x.player),
+        ]);
+        if (aSpread !== bSpread) return aSpread - bSpread;
       }
 
       // 1. 참가순(도착 순서) 최우선: 먼저 온 참가자 그룹(평균 참가순 및 최대 순번)이 눈에 띄게 앞선다면 급수나 종목에 무관하게 먼저 배정
@@ -7048,6 +9153,14 @@ export function generateQueueMatchesByArrivalOrder(
           );
           if (aDup !== bDup) return aDup - bDup;
         }
+        if ((options.mode === 'skill_first' || options.mode === 'balanced') && unassignedPlayers.length > 0) {
+          const avgTier =
+            unassignedPlayers.reduce((s, u) => s + (TIER_SCORES[u.tier] || 1), 0) /
+            unassignedPlayers.length;
+          const aTierGap = Math.abs((TIER_SCORES[a.tier] || 1) - avgTier);
+          const bTierGap = Math.abs((TIER_SCORES[b.tier] || 1) - avgTier);
+          if (Math.abs(aTierGap - bTierGap) > 0.01) return aTierGap - bTierGap;
+        }
         return getPlayerRegistrationTime(a) - getPlayerRegistrationTime(b);
       });
     };
@@ -7058,7 +9171,7 @@ export function generateQueueMatchesByArrivalOrder(
     let teamBPlayers: [Player, Player] | null = null;
     let title = '';
 
-    if (options.mode === 'doubles_only') {
+    if (genderPriority === 'same_gender_first') {
       if (males.length > 0) {
         const takeM = males.slice(0, Math.min(4, males.length)).map((x) => x.player);
         const needed = 4 - takeM.length;
@@ -7088,38 +9201,36 @@ export function generateQueueMatchesByArrivalOrder(
       } else {
         break;
       }
-    } else if (options.mode === 'mixed_preference' && males.length >= 2 && females.length >= 1 && bFemales.length >= 1) {
-      const m = males.slice(0, 2).map((x) => x.player);
-      const f = [females[0].player, bFemales[0]];
-      const balanced = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], options.avoidDuplicatePartners, options.mode);
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
-      title = '혼복';
-      males = males.slice(2);
-      females = females.slice(1);
-    } else if (options.mode === 'mixed_preference' && males.length >= 1 && females.length >= 2 && bMales.length >= 1) {
-      const m = [males[0].player, bMales[0]];
-      const f = females.slice(0, 2).map((x) => x.player);
-      const balanced = balanceMixedDoublesFour(m[0], m[1], f[0], f[1], options.avoidDuplicatePartners, options.mode);
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
-      title = '혼복';
-      males = males.slice(1);
-      females = females.slice(2);
-    } else if (options.mode === 'mixed_preference' && males.length >= 2 && bFemales.length >= 2) {
-      const m = males.slice(0, 2).map((x) => x.player);
-      const balanced = balanceMixedDoublesFour(m[0], m[1], bFemales[0], bFemales[1], options.avoidDuplicatePartners, options.mode);
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
-      title = '혼복';
-      males = males.slice(2);
-    } else if (options.mode === 'mixed_preference' && females.length >= 2 && bMales.length >= 2) {
-      const f = females.slice(0, 2).map((x) => x.player);
-      const balanced = balanceMixedDoublesFour(bMales[0], bMales[1], f[0], f[1], options.avoidDuplicatePartners, options.mode);
-      teamAPlayers = balanced.teamA;
-      teamBPlayers = balanced.teamB;
-      title = '혼복';
-      females = females.slice(2);
+    } else if (genderPriority === 'mixed_first') {
+      // 혼복우선: 잔여 인원도 반드시 앞선 혼복 팀에서 차출하여 정규 혼복(2남 2여) 전용으로 편성 (남복·여복 배제)
+      const takeM = males.slice(0, Math.min(2, males.length)).map((x) => x.player);
+      const takeF = females.slice(0, Math.min(2, females.length)).map((x) => x.player);
+      if (takeM.length === 0 && takeF.length === 0) {
+        break;
+      }
+      const needM = 2 - takeM.length;
+      const needF = 2 - takeF.length;
+      const takeMIds = new Set(takeM.map((p) => p.id));
+      const takeFIds = new Set(takeF.map((p) => p.id));
+      const availBMales = bMales.filter((p) => !takeMIds.has(p.id));
+      const availBFemales = bFemales.filter((p) => !takeFIds.has(p.id));
+      if (availBMales.length >= needM && availBFemales.length >= needF) {
+        const finalM = [...takeM, ...availBMales.slice(0, needM)];
+        const finalF = [...takeF, ...availBFemales.slice(0, needF)];
+        const balanced = balanceMixedDoublesFour(
+          finalM[0],
+          finalM[1],
+          finalF[0],
+          finalF[1],
+          options.avoidDuplicatePartners,
+          options.mode
+        );
+        teamAPlayers = balanced.teamA;
+        teamBPlayers = balanced.teamB;
+        title = '혼복';
+      }
+      males = males.slice(takeM.length);
+      females = females.slice(takeF.length);
     } else if (males.length >= 3 && bMales.length >= 1) {
       const p = males.slice(0, 3).map((x) => x.player);
       const balanced = balanceDoublesFour(p[0], p[1], p[2], bMales[0], options.avoidDuplicatePartners, options.mode);
@@ -7223,6 +9334,54 @@ export function generateQueueMatchesByArrivalOrder(
       break;
     }
 
+    // 완전 랜덤 모드이고 종목 전용(복식우선/혼복우선)이 아닐 때: 차출할 앞선 경기가 없고 3:1 성비 불균형(3M+1F 또는 3F+1M)만 남은 경우 3:1 혼복 허용
+    if (
+      !teamAPlayers &&
+      !teamBPlayers &&
+      options.mode === 'random' &&
+      allowMixed &&
+      allowSameGender &&
+      newMatches.length === 0
+    ) {
+      const remAllMales = orderedAvailable
+        .filter(({ player }) => player.gender === 'M')
+        .map((x) => x.player);
+      const remAllFemales = orderedAvailable
+        .filter(({ player }) => player.gender === 'F')
+        .map((x) => x.player);
+      if (remAllMales.length >= 3 && remAllFemales.length >= 1) {
+        const x3mRes = selectRandomThreeAndOne(
+          remAllMales,
+          remAllFemales,
+          options.avoidDuplicatePartners,
+          undefined,
+          undefined,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        teamAPlayers = x3mRes.teamA;
+        teamBPlayers = x3mRes.teamB;
+        title = '혼복(3:1)';
+        males = [];
+        females = [];
+      } else if (remAllFemales.length >= 3 && remAllMales.length >= 1) {
+        const x3fRes = selectRandomThreeAndOne(
+          remAllFemales,
+          remAllMales,
+          options.avoidDuplicatePartners,
+          undefined,
+          undefined,
+          allPlayers,
+          options.avoidConsecutiveRests
+        );
+        teamAPlayers = x3fRes.teamA;
+        teamBPlayers = x3fRes.teamB;
+        title = '혼복(3:1)';
+        males = [];
+        females = [];
+      }
+    }
+
     if (!teamAPlayers || !teamBPlayers) {
       continue;
     }
@@ -7253,11 +9412,35 @@ export function generateQueueMatchesByArrivalOrder(
   }
 
 
-  if (newMatches.length === 0) {
+  const verifiedArrivalMatches = enforceMatchExclusionOnMatchBatch(
+    newMatches,
+    orderedAvailable.map((item) => item.player),
+    options
+  );
+
+  if (verifiedArrivalMatches.length === 0) {
+    if (
+      orderedAvailable.length >= 4 &&
+      orderedAvailable.some((item) => (item.player.excludedPlayerIds?.length || 0) > 0)
+    ) {
+      throw new Error(
+        '매칭 차단 설정으로 인해 현재 참가자 구성으로는 같은 코트에 배정할 수 있는 경기가 없습니다.'
+      );
+    }
+    if (genderPriority === 'same_gender_first') {
+      throw new Error(
+        `복식우선 설정에서는 남복(남 4명) 또는 여복(여 4명)만 편성 가능합니다. (현재 참가자: 남 ${initialMaleCount}명, 여 ${initialFemaleCount}명)`
+      );
+    }
+    if (genderPriority === 'mixed_first') {
+      throw new Error(
+        `혼복우선 설정에서는 혼복(남 2명, 여 2명)만 편성 가능합니다. (현재 참가자: 남 ${initialMaleCount}명, 여 ${initialFemaleCount}명)`
+      );
+    }
     throw new Error('참가자 순서에 맞춰 배정할 수 있는 유효한 복식/혼복 조합을 생성하지 못했습니다.');
   }
 
-  return newMatches;
+  return verifiedArrivalMatches;
 }
 
 /**
@@ -7311,6 +9494,28 @@ export function createSpecialMatchFromSelectedPlayers(
 
   if (selectedPlayers.length !== 4) {
     throw new Error('선택한 선수 정보를 찾을 수 없습니다.');
+  }
+
+  const specialExcludedPairs = getExcludedPairsInGroup(selectedPlayers);
+  if (specialExcludedPairs.length > 0) {
+    throw new Error(
+      `매칭 차단으로 설정된 회원(${formatExcludedPairsMessage(specialExcludedPairs)})은 같은 스페셜 게임(같은 코트)에 배정할 수 없습니다.\n전체 회원 관리의 매칭 차단에서 해제 후 이용해 주세요.`
+    );
+  }
+
+  const selectedIdSet = new Set(uniqueIds);
+  const hasIdenticalSpecialInQueue = (existingQueuedMatches || []).some((m) => {
+    if (!m.isSpecialMatch) return false;
+    const mIds = [
+      m.teamA?.player1Id,
+      m.teamA?.player2Id,
+      m.teamB?.player1Id,
+      m.teamB?.player2Id,
+    ].filter((id): id is string => Boolean(id));
+    return mIds.length === 4 && mIds.every((id) => selectedIdSet.has(id));
+  });
+  if (hasIdenticalSpecialInQueue) {
+    throw new Error('선택한 4명으로 생성된 스페셜 게임이 이미 대기열에 있습니다.');
   }
 
   for (const sp of selectedPlayers) {
@@ -7379,8 +9584,8 @@ export function createSpecialMatchFromSelectedPlayers(
     return raw + offset;
   };
 
-  // 생성 시점의 선택 선수 4명의 기준 배정 단계(최솟값)를 목표 단계로 고정 기록
-  const specialTargetLevel = Math.min(...selectedPlayers.map((p) => getAssignedIntLevel(p)));
+  // 생성 시점의 선택 선수 4명의 기준 배정 단계(최댓값)를 목표 단계로 기록
+  const specialTargetLevel = Math.max(...selectedPlayers.map((p) => getAssignedIntLevel(p)));
 
   const avoidDup = options?.avoidDuplicatePartners ?? true;
   const currentMode = options?.mode ?? 'balanced';
@@ -7465,6 +9670,17 @@ export function createSpecialMatchFromSelectedPlayers(
     .reduce((max, m) => Math.max(max, m.startedAt || 0), 0);
   const startedAt = Math.max(Date.now(), maxExistingSpecialTime + 1);
 
+  const playerSnapshots: CourtMatch['playerSnapshots'] = {};
+  selectedPlayers.forEach((p) => {
+    playerSnapshots[p.id] = {
+      id: p.id,
+      name: p.name,
+      tier: p.tier,
+      gender: p.gender,
+      ...(p.coneNumber !== undefined ? { coneNumber: p.coneNumber } : {}),
+    };
+  });
+
   return {
     id: generateId(),
     courtNumber: 0,
@@ -7484,6 +9700,7 @@ export function createSpecialMatchFromSelectedPlayers(
     isSpecialMatch: true,
     specialTargetLevel,
     startedAt,
+    playerSnapshots,
   };
 }
 
@@ -7610,6 +9827,128 @@ export function getSpecialMatchTurnInfo(
       !isPlayerLastMatchCompleted(p)
   );
 
+  const getMatchPlayerIds = (m: CourtMatch): string[] =>
+    [
+      m.teamA?.player1Id,
+      m.teamA?.player2Id,
+      m.teamB?.player1Id,
+      m.teamB?.player2Id,
+    ].filter((id): id is string => Boolean(id));
+
+  const getPlayerWaitTs = (p: Player): number =>
+    p.waitingSince ?? p.registeredAt ?? p.createdAt ?? 0;
+
+  // 주어진 대기열 누적 카운트(scanCountMap) 기준, nextNormal이 specialMatch보다
+  // 앞 순서에 위치해야 하는지(true) 아니면 specialMatch가 nextNormal 앞에 들어가야 하는지(false) 판별
+  const shouldNormalPrecedeSpecial = (
+    nextNormal: CourtMatch,
+    scanCountMap: Record<string, number>
+  ): boolean => {
+    const nextIds = getMatchPlayerIds(nextNormal);
+    if (nextIds.length === 0) return false;
+
+    const scanRawMap: Record<string, number> = {};
+    eligiblePlayers.forEach((p) => {
+      const inCourt = activeCourtIds.has(p.id) ? 1 : 0;
+      const inScanQueue = scanCountMap[p.id] || 0;
+      scanRawMap[p.id] = (p.gamesPlayed || 0) + inCourt + inScanQueue;
+    });
+    const scanOffsetMap = computeRelativeLateOffsetMap(eligiblePlayers, {
+      rawAssignedMap: scanRawMap,
+    });
+
+    const getLevel = (p: Player): number => {
+      const raw = scanRawMap[p.id] ?? p.gamesPlayed ?? 0;
+      const offset = scanOffsetMap[p.id] ?? getPlayerEffectiveOffset(p, allPlayers);
+      return raw + offset;
+    };
+
+    const specialLevels = specialPlayers.map(getLevel);
+    const specialMinLevel = Math.min(...specialLevels);
+    const specialAvgLevel =
+      specialLevels.reduce((sum, lvl) => sum + lvl, 0) / specialLevels.length;
+
+    const nextPlayers = nextIds
+      .map((id) => playerMap.get(id))
+      .filter((p): p is Player => Boolean(p));
+    if (nextPlayers.length === 0) return false;
+
+    const nextLevels = nextPlayers.map(getLevel);
+    const nextMinLevel = Math.min(...nextLevels);
+    const nextAvgLevel =
+      nextLevels.reduce((sum, lvl) => sum + lvl, 0) / nextLevels.length;
+
+    // 1) 더 적은 게임 단계의 선수가 포함된 일반 경기는 스페셜 경기보다 먼저 배정되어야 함
+    if (nextMinLevel !== specialMinLevel) {
+      return nextMinLevel < specialMinLevel;
+    }
+
+    // 2) 평균 게임 단계가 더 낮은 경기가 먼저 배정
+    if (Math.abs(nextAvgLevel - specialAvgLevel) > 1e-6) {
+      return nextAvgLevel < specialAvgLevel;
+    }
+
+    // 3) 동급 단계에서 현재 타 코트 진행 중인 선수가 포함된 일반 경기는
+    //    이미 4명 전원 출전 준비가 끝난 스페셜 경기보다 앞서지 않음
+    const nextHasActiveCourtPlayer = nextIds.some((id) => activeCourtIds.has(id));
+    if (nextHasActiveCourtPlayer) {
+      return false;
+    }
+
+    // 4) 동급 단계에서는 연속 휴식 라운드 수가 많은(더 오래 기다린) 경기가 먼저 배정
+    const specialAvgRest =
+      specialPlayers.reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0) /
+      specialPlayers.length;
+    const nextAvgRest =
+      nextPlayers.reduce((sum, p) => sum + (p.consecutiveRestRounds || 0), 0) /
+      nextPlayers.length;
+    if (Math.abs(nextAvgRest - specialAvgRest) > 1e-6) {
+      return nextAvgRest > specialAvgRest;
+    }
+
+    // 5) 연속 휴식 라운드도 동일하면 더 먼저 대기/등록한 선수들이 포함된 경기가 먼저 배정
+    const specialAvgWaitTs =
+      specialPlayers.reduce((sum, p) => sum + getPlayerWaitTs(p), 0) / specialPlayers.length;
+    const nextAvgWaitTs =
+      nextPlayers.reduce((sum, p) => sum + getPlayerWaitTs(p), 0) / nextPlayers.length;
+    if (Math.abs(nextAvgWaitTs - specialAvgWaitTs) > 1) {
+      return nextAvgWaitTs < specialAvgWaitTs;
+    }
+
+    // 6) 완전히 동률일 경우 먼저 생성된 경기 우선
+    return (nextNormal.startedAt ?? 0) < (specialMatch.startedAt ?? 0);
+  };
+
+  // 주어진 시작 위치(startIdx)부터 normalQueue를 순회하며
+  // 스페셜 경기보다 명백히 앞선 일반 경기들 뒤의 정확한 삽입 위치(insertIdx)를 계산
+  const findExactInsertIndex = (
+    startIdx: number,
+    baseCountMap: Record<string, number>
+  ): number => {
+    let insertIdx = startIdx;
+    const scanCountMap: Record<string, number> = { ...baseCountMap };
+    while (insertIdx < normalQueue.length) {
+      const nextNormal = normalQueue[insertIdx];
+      if (shouldNormalPrecedeSpecial(nextNormal, scanCountMap)) {
+        getMatchPlayerIds(nextNormal).forEach((id) => {
+          scanCountMap[id] = (scanCountMap[id] || 0) + 1;
+        });
+        insertIdx += 1;
+      } else {
+        break;
+      }
+    }
+    return insertIdx;
+  };
+
+  // 일반 대기열의 앞에서부터 minPrefixIdx까지의 기본 누적 배정 수 초기화
+  const prefixQueueCountMap: Record<string, number> = {};
+  for (let i = 0; i < minPrefixIdx && i < normalQueue.length; i++) {
+    getMatchPlayerIds(normalQueue[i]).forEach((id) => {
+      prefixQueueCountMap[id] = (prefixQueueCountMap[id] || 0) + 1;
+    });
+  }
+
   // 모든 스페셜 대기에 묶여 있는 선수들은 일반 경기 후보군에서 보호(Hold)되므로 비교 대상(otherEligible)에서 제외
   const allSpecialHoldIds = getSpecialMatchHoldPlayerIds(
     allPlayers,
@@ -7618,75 +9957,46 @@ export function getSpecialMatchTurnInfo(
   );
   const otherEligible = eligiblePlayers.filter((p) => !allSpecialHoldIds.has(p.id));
   if (otherEligible.length < 4) {
-    return { isReady: true, insertBeforeNormalIndex: minPrefixIdx };
+    return {
+      isReady: true,
+      insertBeforeNormalIndex: findExactInsertIndex(minPrefixIdx, prefixQueueCountMap),
+    };
   }
-
-  // 전체 일반 대기열 기준 스페셜 선수들의 현재 목표 단계(targetLevel) 산출
-  const totalNormalQueueCountMap: Record<string, number> = {};
-  normalQueue.forEach((m) => {
-    [m.teamA?.player1Id, m.teamA?.player2Id, m.teamB?.player1Id, m.teamB?.player2Id].forEach(
-      (id) => {
-        if (id) totalNormalQueueCountMap[id] = (totalNormalQueueCountMap[id] || 0) + 1;
-      }
-    );
-  });
-
-  const totalAssignedRawMap: Record<string, number> = {};
-  eligiblePlayers.forEach((p) => {
-    const inCourt = activeCourtIds.has(p.id) ? 1 : 0;
-    const inNormalQueue = totalNormalQueueCountMap[p.id] || 0;
-    totalAssignedRawMap[p.id] = (p.gamesPlayed || 0) + inCourt + inNormalQueue;
-  });
-
-  const totalRelativeOffsetMap = computeRelativeLateOffsetMap(eligiblePlayers, {
-    rawAssignedMap: totalAssignedRawMap,
-  });
-
-  const minCurrentSLevel = Math.min(
-    ...specialPlayers.map((p) => {
-      const raw = totalAssignedRawMap[p.id] ?? p.gamesPlayed ?? 0;
-      const offset = totalRelativeOffsetMap[p.id] ?? getPlayerEffectiveOffset(p, allPlayers);
-      return raw + offset;
-    })
-  );
-  const targetLevel =
-    typeof specialMatch.specialTargetLevel === 'number'
-      ? Math.min(specialMatch.specialTargetLevel, minCurrentSLevel)
-      : minCurrentSLevel;
 
   // 스페셜 대기 외 나머지 참가자(otherEligible) 중에서 성비 조건상 실제로 일반 경기 편성이 가능한 인원만 판별
   const mode = options?.mode ?? 'balanced';
+  const genderPriority = getEffectiveGenderPriority(options);
+  const allowMixed = genderPriority !== 'same_gender_first';
+  const allowSameGender = genderPriority !== 'mixed_first';
   const otherMales = otherEligible.filter((p) => p.gender === 'M');
   const otherFemales = otherEligible.filter((p) => p.gender === 'F');
   const canAssignMale =
-    otherMales.length >= 4 ||
-    (mode !== 'doubles_only' && otherMales.length >= 2 && otherFemales.length >= 2) ||
-    (mode === 'random' && otherEligible.length >= 4 && otherMales.length >= 1 && otherFemales.length >= 1);
+    (allowSameGender && otherMales.length >= 4) ||
+    (allowMixed && otherMales.length >= 2 && otherFemales.length >= 2) ||
+    (mode === 'random' &&
+      allowMixed &&
+      allowSameGender &&
+      otherEligible.length >= 4 &&
+      otherMales.length >= 1 &&
+      otherFemales.length >= 1);
   const canAssignFemale =
-    otherFemales.length >= 4 ||
-    (mode !== 'doubles_only' && otherMales.length >= 2 && otherFemales.length >= 2) ||
-    (mode === 'random' && otherEligible.length >= 4 && otherMales.length >= 1 && otherFemales.length >= 1);
+    (allowSameGender && otherFemales.length >= 4) ||
+    (allowMixed && otherMales.length >= 2 && otherFemales.length >= 2) ||
+    (mode === 'random' &&
+      allowMixed &&
+      allowSameGender &&
+      otherEligible.length >= 4 &&
+      otherMales.length >= 1 &&
+      otherFemales.length >= 1);
 
-  // 일반 대기열의 앞에서부터(prefixLen = 0 .. normalQueue.length) 순차 누적하며
-  // 다른 선수들이 모두 targetLevel을 넘어서는 정확한 대기열 입장 순서(prefixLen)를 탐색
-  const prefixQueueCountMap: Record<string, number> = {};
-  for (let i = 0; i < minPrefixIdx && i < normalQueue.length; i++) {
-    const m = normalQueue[i];
-    [m.teamA?.player1Id, m.teamA?.player2Id, m.teamB?.player1Id, m.teamB?.player2Id].forEach(
-      (id) => {
-        if (id) prefixQueueCountMap[id] = (prefixQueueCountMap[id] || 0) + 1;
-      }
-    );
-  }
-
+  // 일반 대기열의 앞에서부터(prefixLen = minPrefixIdx .. normalQueue.length) 순차 누적하며
+  // 스페셜 선수들보다 배정 횟수가 적은(level < targetLevel) 다른 선수들이 모두 배정되는
+  // 정확한 대기열 입장 순서(insertBeforeNormalIndex)를 탐색
   for (let prefixLen = minPrefixIdx; prefixLen <= normalQueue.length; prefixLen++) {
     if (prefixLen > minPrefixIdx) {
-      const m = normalQueue[prefixLen - 1];
-      [m.teamA?.player1Id, m.teamA?.player2Id, m.teamB?.player1Id, m.teamB?.player2Id].forEach(
-        (id) => {
-          if (id) prefixQueueCountMap[id] = (prefixQueueCountMap[id] || 0) + 1;
-        }
-      );
+      getMatchPlayerIds(normalQueue[prefixLen - 1]).forEach((id) => {
+        prefixQueueCountMap[id] = (prefixQueueCountMap[id] || 0) + 1;
+      });
     }
 
     const prefixAssignedRawMap: Record<string, number> = {};
@@ -7700,15 +10010,24 @@ export function getSpecialMatchTurnInfo(
       rawAssignedMap: prefixAssignedRawMap,
     });
 
-    const assignableOthersAtOrBelow = otherEligible.filter((q) => {
+    const targetLevel = Math.max(
+      ...specialPlayers.map((p) => {
+        const raw = prefixAssignedRawMap[p.id] ?? p.gamesPlayed ?? 0;
+        const offset = prefixOffsetMap[p.id] ?? getPlayerEffectiveOffset(p, allPlayers);
+        return raw + offset;
+      })
+    );
+
+    const assignableOthersBelow = otherEligible.filter((q) => {
       if (!(q.gender === 'M' ? canAssignMale : canAssignFemale)) return false;
       const raw = prefixAssignedRawMap[q.id] ?? q.gamesPlayed ?? 0;
       const offset = prefixOffsetMap[q.id] ?? getPlayerEffectiveOffset(q, allPlayers);
-      return raw + offset <= targetLevel;
+      return raw + offset < targetLevel;
     });
 
-    if (assignableOthersAtOrBelow.length < 4) {
-      return { isReady: true, insertBeforeNormalIndex: prefixLen };
+    if (assignableOthersBelow.length < 4) {
+      const insertIdx = findExactInsertIndex(prefixLen, prefixQueueCountMap);
+      return { isReady: true, insertBeforeNormalIndex: insertIdx };
     }
   }
 
@@ -7738,7 +10057,7 @@ export function isSpecialMatchTurnReady(
 /**
  * 스페셜 게임(isSpecialMatch === true)의 대기열 순서를 정렬합니다:
  * - 모든 선수의 배정/진행 순서에 맞게 출전 차례가 도래하여 오로라 애니메이션이 켜진(isReady === true)
- *   스페셜 게임은 대기열 내에서 자신이 입장해야 할 정확한 대기순서(insertBeforeNormalIndex)로 이동합니다.
+ *   스페셜 게임은 대기열 하단에 고정되지 않고 자신이 들어가야 할 정확한 대기순서(insertBeforeNormalIndex)로 이동합니다.
  * - 아직 출전 차례가 되지 않은(isReady === false) 스페셜 게임은
  *   새로운 일반 대기 경기가 추가되더라도 항상 대기열 가장 아래(최하단)에 유지됩니다.
  */
@@ -7770,6 +10089,28 @@ export function orderQueuedMatchesWithSpecial(
     return isSame ? matches : fallbackOrdered;
   }
 
+  const playerMap = new Map<string, Player>(allPlayers.map((p) => [p.id, p]));
+  const getSpecialPriorityKey = (sm: CourtMatch) => {
+    const ps = [
+      sm.teamA?.player1Id,
+      sm.teamA?.player2Id,
+      sm.teamB?.player1Id,
+      sm.teamB?.player2Id,
+    ]
+      .filter((id): id is string => Boolean(id))
+      .map((id) => playerMap.get(id))
+      .filter((p): p is Player => Boolean(p));
+    if (ps.length === 0) {
+      return { avgGames: 999, avgRest: 0, avgWaitTs: Number.MAX_SAFE_INTEGER };
+    }
+    const avgGames = ps.reduce((s, p) => s + (p.gamesPlayed || 0), 0) / ps.length;
+    const avgRest = ps.reduce((s, p) => s + (p.consecutiveRestRounds || 0), 0) / ps.length;
+    const avgWaitTs =
+      ps.reduce((s, p) => s + (p.waitingSince ?? p.registeredAt ?? p.createdAt ?? 0), 0) /
+      ps.length;
+    return { avgGames, avgRest, avgWaitTs };
+  };
+
   const waitingSpecialMatches: CourtMatch[] = [];
   const bucketsBeforeNormal: Map<number, CourtMatch[]> = new Map();
 
@@ -7789,6 +10130,19 @@ export function orderQueuedMatchesWithSpecial(
   for (let i = 0; i <= normalMatches.length; i++) {
     const readyAtI = bucketsBeforeNormal.get(i);
     if (readyAtI && readyAtI.length > 0) {
+      if (readyAtI.length > 1) {
+        readyAtI.sort((a, b) => {
+          const ka = getSpecialPriorityKey(a);
+          const kb = getSpecialPriorityKey(b);
+          if (Math.abs(ka.avgGames - kb.avgGames) > 1e-6) return ka.avgGames - kb.avgGames;
+          if (Math.abs(ka.avgRest - kb.avgRest) > 1e-6) return kb.avgRest - ka.avgRest;
+          if (Math.abs(ka.avgWaitTs - kb.avgWaitTs) > 1) return ka.avgWaitTs - kb.avgWaitTs;
+          const tA = a.startedAt ?? 0;
+          const tB = b.startedAt ?? 0;
+          if (tA !== tB) return tA - tB;
+          return a.id.localeCompare(b.id);
+        });
+      }
       ordered.push(...readyAtI);
     }
     if (i < normalMatches.length) {

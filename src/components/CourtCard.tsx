@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   CourtMatch,
   CourtInfo,
@@ -15,13 +15,23 @@ import {
   removeConeFromTurnQueue,
   formatConeTurnSequence,
 } from '../types';
-import { ArrowLeftRight, Check, RotateCcw, Settings2, Trash2, AlertTriangle, Coffee, GraduationCap, Flag, DoorOpen } from 'lucide-react';
+import { ArrowLeftRight, Check, RotateCcw, Settings2, Trash2, AlertTriangle, Coffee, GraduationCap, Flag, DoorOpen, Volume2, Loader2, Lock } from 'lucide-react';
 import { ConeIcon } from './ConeIcon';
 import { CourtTitleBadge } from './CourtTitleBadge';
+import { CourtNumberPickerPanel } from './CourtNumberPickerPanel';
 import { HeaderConeScroll } from './HeaderConeScroll';
 import { DragScrollContainer } from './DragScrollContainer';
 import { PartnerDot } from './PartnerDot';
+import { CourtElapsedTimer } from './CourtElapsedTimer';
 import { soundEffects } from '../utils/audio';
+import { voiceAnnouncer, buildCourtEntryAnnouncement, VoicePlaybackStatus } from '../utils/voiceAnnouncement';
+import { publishCourtVoiceAnnouncement } from '../utils/liveAnnouncementSync';
+import {
+  isCourtAssignHighlighted,
+  isCourtVoiceHighlighted,
+  subscribeCourtAssignHighlights,
+} from '../utils/courtHighlight';
+import { useBackHandler } from '../utils/backHandler';
 
 interface CourtCardProps {
   match: CourtMatch;
@@ -43,9 +53,16 @@ interface CourtCardProps {
   activeMatches?: CourtMatch[];
   queuedMatches?: CourtMatch[];
   conflictPlayerIds?: string[];
+  allPlayersList?: Player[];
+  playerMatchStatsMap?: Map<string, { activeCount: number; queuedCount: number }>;
+  laterDuplicateMatchIdsByPlayer?: Map<string, Set<string>>;
+  conflictPlayerIdSet?: Set<string>;
+  isLoggedIn?: boolean;
+  onRequireLoginAlert?: () => void;
+  otherUsedCourtNumbers?: string[];
 }
 
-export const CourtCard: React.FC<CourtCardProps> = ({
+export const CourtCard: React.FC<CourtCardProps> = React.memo(({
   match,
   court,
   playersMap,
@@ -65,36 +82,73 @@ export const CourtCard: React.FC<CourtCardProps> = ({
   activeMatches = [],
   queuedMatches = [],
   conflictPlayerIds = [],
+  allPlayersList,
+  playerMatchStatsMap,
+  laterDuplicateMatchIdsByPlayer,
+  conflictPlayerIdSet,
+  isLoggedIn = false,
+  onRequireLoginAlert,
+  otherUsedCourtNumbers = [],
 }) => {
   const [showConeSettings, setShowConeSettings] = useState(false);
+  const [showNumberPicker, setShowNumberPicker] = useState(false);
   const settingsPanelRef = useRef<HTMLDivElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
-  const fallbackStartRef = useRef<number>(Date.now());
+  const titleBadgeRef = useRef<HTMLDivElement>(null);
+
+  const resolvedAllPlayers = useMemo(
+    () => allPlayersList ?? Array.from(playersMap.values()),
+    [allPlayersList, playersMap]
+  );
+
+  const isMatchingVoiceKey = (key: string | null) =>
+    key === match.id || key === `account_remote:${match.id}`;
+
+  const [voiceStatus, setVoiceStatus] = useState<VoicePlaybackStatus>(() => {
+    const st = voiceAnnouncer.getState();
+    return isMatchingVoiceKey(st.key) ? st.status : 'idle';
+  });
 
   useEffect(() => {
-    fallbackStartRef.current = Date.now();
+    const matchesCurrent = (key: string | null) =>
+      key === match.id || key === `account_remote:${match.id}`;
+    const current = voiceAnnouncer.getState();
+    setVoiceStatus(matchesCurrent(current.key) ? current.status : 'idle');
+    const unsubscribe = voiceAnnouncer.subscribeState((st) => {
+      setVoiceStatus(matchesCurrent(st.key) ? st.status : 'idle');
+    });
+    return () => {
+      unsubscribe();
+      voiceAnnouncer.stop(match.id);
+    };
   }, [match.id]);
 
-  const computeElapsedSeconds = () => {
-    const start = match.startedAt || fallbackStartRef.current;
-    const end = match.status === 'completed' && match.completedAt ? match.completedAt : Date.now();
-    return Math.max(0, Math.floor((end - start) / 1000));
-  };
+  const courtNumberKey = Number(court?.courtNumber ?? match.courtNumber);
+  const [isAssignHighlighted, setIsAssignHighlighted] = useState<boolean>(() =>
+    isCourtAssignHighlighted(courtNumberKey, match.id)
+  );
+  const [isRemoteVoiceHighlighted, setIsRemoteVoiceHighlighted] = useState<boolean>(() =>
+    isCourtVoiceHighlighted(courtNumberKey, match.id)
+  );
 
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(computeElapsedSeconds);
+  const isLoadingVoice = voiceStatus === 'loading';
+  const isSpeaking = voiceStatus === 'speaking';
+  const isVoiceActive = isLoadingVoice || isSpeaking || isRemoteVoiceHighlighted;
 
   useEffect(() => {
-    setElapsedSeconds(computeElapsedSeconds());
-    if (match.status === 'completed') return;
-    const interval = setInterval(() => {
-      setElapsedSeconds(computeElapsedSeconds());
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [match.id, match.startedAt, match.status, match.completedAt]);
+    const syncHighlight = () => {
+      setIsAssignHighlighted(isCourtAssignHighlighted(courtNumberKey, match.id));
+      setIsRemoteVoiceHighlighted(isCourtVoiceHighlighted(courtNumberKey, match.id));
+    };
+    syncHighlight();
+    return subscribeCourtAssignHighlights(syncHighlight);
+  }, [courtNumberKey, match.id]);
 
-  const formattedElapsed = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(
-    elapsedSeconds % 60
-  ).padStart(2, '0')}`;
+  useBackHandler(() => {
+    if (!showConeSettings) return false;
+    setShowConeSettings(false);
+    return true;
+  }, showConeSettings);
 
   useEffect(() => {
     if (!showConeSettings) return;
@@ -168,19 +222,101 @@ export const CourtCard: React.FC<CourtCardProps> = ({
 
   const isCompleted = match.status === 'completed';
 
+  const announcementPlayerNames = [
+    p1?.name ?? match.playerSnapshots?.[match.teamA.player1Id]?.name,
+    p2?.name ?? match.playerSnapshots?.[match.teamA.player2Id]?.name,
+    p3?.name ?? match.playerSnapshots?.[match.teamB.player1Id]?.name,
+    p4?.name ?? match.playerSnapshots?.[match.teamB.player2Id]?.name,
+  ];
+
+  const announcementCourtName = court?.name || match.courtName;
+  const announcementCourtNumber = court?.courtNumber ?? match.courtNumber;
+  const announcementPreview = buildCourtEntryAnnouncement({
+    courtName: announcementCourtName,
+    courtNumber: announcementCourtNumber,
+    playerNames: announcementPlayerNames,
+  }).displayText;
+
+  const handleToggleVoiceAnnouncement = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!isLoggedIn) {
+      if (onRequireLoginAlert) {
+        onRequireLoginAlert();
+      } else {
+        soundEffects.playScorePoint();
+      }
+      return;
+    }
+    const currentKey = voiceAnnouncer.getActiveKey();
+    if (currentKey === match.id || currentKey === `account_remote:${match.id}`) {
+      voiceAnnouncer.stop();
+      void publishCourtVoiceAnnouncement({
+        action: 'stop',
+        matchId: match.id,
+        courtName: announcementCourtName,
+        courtNumber: announcementCourtNumber,
+        playerNames: announcementPlayerNames,
+        displayText: announcementPreview,
+      });
+      return;
+    }
+
+    const result = voiceAnnouncer.toggleCourtAnnouncement(match.id, {
+      courtName: announcementCourtName,
+      courtNumber: announcementCourtNumber,
+      playerNames: announcementPlayerNames,
+    });
+    void publishCourtVoiceAnnouncement({
+      action: result.started ? 'announce' : 'stop',
+      matchId: match.id,
+      courtName: announcementCourtName,
+      courtNumber: announcementCourtNumber,
+      playerNames: announcementPlayerNames,
+      displayText: result.text,
+    });
+  };
+
   const handleFinish = () => {
+    if (isVoiceActive) {
+      void publishCourtVoiceAnnouncement({
+        action: 'stop',
+        matchId: match.id,
+        courtName: announcementCourtName,
+        courtNumber: announcementCourtNumber,
+        playerNames: announcementPlayerNames,
+        displayText: announcementPreview,
+      });
+      voiceAnnouncer.stop();
+    } else {
+      voiceAnnouncer.stop(match.id);
+    }
     soundEffects.playWhistle();
     onCompleteMatch(match.id);
   };
 
   const handleFinishAndRotateTurn = () => {
+    if (isVoiceActive) {
+      void publishCourtVoiceAnnouncement({
+        action: 'stop',
+        matchId: match.id,
+        courtName: announcementCourtName,
+        courtNumber: announcementCourtNumber,
+        playerNames: announcementPlayerNames,
+        displayText: announcementPreview,
+      });
+      voiceAnnouncer.stop();
+    } else {
+      voiceAnnouncer.stop(match.id);
+    }
     soundEffects.playWhistle();
     onCompleteMatch(match.id);
   };
 
-  // Check if player is duplicated on another active court.
-  // 나중에 코트에 배정된 선수/경기에게만 경고 표시 적용 (먼저 배정되어 있던 앞선 경기 선수는 경고 제외)
+  // Check if player is duplicated on another active court (O(1) lookup when pre-indexed by CourtBoardView)
   const checkIsLaterDuplicate = (playerId: string) => {
+    if (laterDuplicateMatchIdsByPlayer) {
+      return Boolean(laterDuplicateMatchIdsByPlayer.get(playerId)?.has(match.id));
+    }
     const matchesWithPlayer = (activeMatches || []).filter(
       (m) =>
         m.teamA.player1Id === playerId ||
@@ -190,23 +326,16 @@ export const CourtCard: React.FC<CourtCardProps> = ({
     );
     if (matchesWithPlayer.length <= 1) return false;
 
-    // 배정된 시점(playerAssignedAt 또는 startedAt)을 최우선 기준으로 오름차순 정렬
-    // 먼저 배정된 경기(time이 작음)가 0번 인덱스 -> 앞순서이므로 경고 미표시 (false)
-    // 나중에 코트에 배정된 경기(time이 큼) -> 뒷순서이므로 경고 표시 (true)
     const sorted = [...matchesWithPlayer].sort((a, b) => {
       const timeA = a.playerAssignedAt?.[playerId] ?? a.startedAt ?? 0;
       const timeB = b.playerAssignedAt?.[playerId] ?? b.startedAt ?? 0;
       if (timeA !== timeB) {
-        return timeA - timeB; // 오름차순: 가장 먼저 배정된 경기 우선
+        return timeA - timeB;
       }
-      // 시간까지 완전히 동일할 경우(동시 생성), 코트 번호 낮은 코트를 앞순서로 간주
       return a.courtNumber - b.courtNumber;
     });
 
-    const earliestMatch = sorted[0];
-    // 현재 경기가 가장 먼저 배정된 경기라면 경고 미표시 (false)
-    // 나중에 배정된 경기라면 경고 표시 (true)
-    return match.id !== earliestMatch.id;
+    return match.id !== sorted[0].id;
   };
 
   const renderPlayerItem = (
@@ -234,7 +363,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
       return (
         <div
           key={index}
-          className={`p-3 ${cornerClass} border border-dashed border-slate-700 text-slate-500 text-xs flex items-center`}
+          className={`p-3 ${cornerClass} border border-dashed border-slate-300 dark:border-slate-700 text-slate-500 text-xs flex items-center`}
         >
           <div className={`w-full text-center ${innerRectBoxClass}`}>
             선수 미배정
@@ -251,7 +380,10 @@ export const CourtCard: React.FC<CourtCardProps> = ({
     const tierMeta = TIER_LABELS[player.tier] || TIER_LABELS.Beginner;
 
     // 앞순서에 배정된 선수는 경고표시 제외, 뒷순서 중복 코트 또는 대기열 코트투입 중복 충돌 선수에게 표시
-    const isDuplicate = checkIsLaterDuplicate(player.id) || conflictPlayerIds.includes(player.id);
+    const isConflict = conflictPlayerIdSet
+      ? conflictPlayerIdSet.has(player.id)
+      : conflictPlayerIds.includes(player.id);
+    const isDuplicate = checkIsLaterDuplicate(player.id) || isConflict;
     const isResting = player.specialStatus === 'resting';
     const isLesson = player.specialStatus === 'lesson';
     const isLastMatchDone = isPlayerLastMatchCompleted(player);
@@ -260,16 +392,16 @@ export const CourtCard: React.FC<CourtCardProps> = ({
     const cardBgClass = isSelected
       ? 'bg-amber-500/20 border-amber-400 ring-2 ring-amber-400/50 shadow-md'
       : isDuplicate
-      ? 'bg-orange-950/60 border-2 border-orange-500 ring-2 ring-orange-400/90 animate-pulse text-orange-100 shadow-lg shadow-orange-500/30'
+      ? 'bg-orange-100/95 dark:bg-orange-950/60 border-2 border-orange-500 ring-2 ring-orange-400/75 dark:ring-orange-400/90 animate-pulse text-orange-900 dark:text-orange-100 shadow-md shadow-orange-500/20 dark:shadow-lg dark:shadow-orange-500/30'
       : isResting
-      ? 'bg-slate-900/90 border-2 border-amber-500/80 ring-1 ring-amber-400/50 shadow-md shadow-amber-500/20'
+      ? 'bg-white/90 dark:bg-slate-900/90 border-2 border-amber-500/80 ring-1 ring-amber-400/50 shadow-md shadow-amber-500/20'
       : isLesson
-      ? 'bg-slate-900/90 border-2 border-indigo-500/80 ring-1 ring-indigo-400/50 shadow-md shadow-indigo-500/20'
+      ? 'bg-white/90 dark:bg-slate-900/90 border-2 border-indigo-500/80 ring-1 ring-indigo-400/50 shadow-md shadow-indigo-500/20'
       : isLastMatchDone
-      ? 'bg-slate-900/80 border-2 border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
+      ? 'bg-white/80 dark:bg-slate-900/80 border-2 border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
       : isLastMatchActive
-      ? 'bg-slate-900/90 border-2 border-rose-500/80 ring-1 ring-rose-400/50 shadow-md shadow-rose-500/20'
-      : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700/80 hover:border-slate-600';
+      ? 'bg-white/90 dark:bg-slate-900/90 border-2 border-rose-500/80 ring-1 ring-rose-400/50 shadow-md shadow-rose-500/20'
+      : 'bg-white/90 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 border-slate-300/80 dark:border-slate-700/80 hover:border-slate-300 dark:hover:border-slate-600';
 
     return (
       <div
@@ -277,20 +409,20 @@ export const CourtCard: React.FC<CourtCardProps> = ({
         data-player-swap-item="true"
         data-conflict-duplicate-player={isDuplicate ? 'true' : undefined}
         onClick={() => onSelectPlayerForSwap(player.id, match.id, team, slot)}
-        className={`p-3 ${cornerClass} border transition-all cursor-pointer select-none touch-manipulation group relative overflow-hidden ${cardBgClass}`}
+        className={`p-3 ${cornerClass} border transition-colors cursor-pointer select-none touch-manipulation group relative overflow-hidden ${cardBgClass}`}
       >
-        {/* Centered Gently Blinking Overlay when hovered, active/dragged, or selected */}
+        {/* Centered Overlay when hovered/active or selected (비활성 상태에서는 불필요한 blur/pulse GPU 레이어 제거) */}
         {isSelected ? (
-          <div className={`absolute inset-0 bg-slate-950/85 backdrop-blur-[2px] rounded-[inherit] flex items-center justify-center p-2 ${innerRectBoxClass} z-10 pointer-events-none`}>
-            <div className="px-3 py-1.5 rounded-lg bg-amber-500/25 border border-amber-400 text-amber-300 text-xs font-bold flex items-center gap-1.5 animate-pulse shadow-lg shadow-amber-500/30">
-              <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <div className={`absolute inset-0 bg-slate-100/90 dark:bg-slate-950/90 rounded-[inherit] flex items-center justify-center p-2 ${innerRectBoxClass} z-10 pointer-events-none`}>
+            <div className="px-3 py-1.5 rounded-lg bg-amber-500/25 border border-amber-400 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-1.5 animate-pulse shadow-lg shadow-amber-500/30">
+              <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>교체 대상 선택</span>
             </div>
           </div>
         ) : (
-          <div className={`absolute inset-0 bg-slate-950/80 backdrop-blur-[1.5px] rounded-[inherit] opacity-0 group-hover:opacity-100 group-active:opacity-100 flex items-center justify-center p-2 ${innerRectBoxClass} z-10 transition-opacity pointer-events-none`}>
-            <div className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400 text-emerald-300 text-xs font-bold flex items-center gap-1.5 animate-pulse shadow-md shadow-emerald-500/25">
-              <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <div className={`absolute inset-0 bg-slate-100/88 dark:bg-slate-950/88 rounded-[inherit] opacity-0 group-hover:opacity-100 group-active:opacity-100 flex items-center justify-center p-2 ${innerRectBoxClass} z-10 transition-opacity duration-150 pointer-events-none`}>
+            <div className="px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-400 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-1.5 shadow-md shadow-emerald-500/25">
+              <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span>선수 교체</span>
             </div>
           </div>
@@ -303,50 +435,50 @@ export const CourtCard: React.FC<CourtCardProps> = ({
               <span
                 className={`font-bold text-sm truncate ${
                   isLastMatchDone
-                    ? 'text-slate-300'
+                    ? 'text-slate-700 dark:text-slate-300'
                     : player.gender === 'M'
-                    ? 'text-blue-400'
-                    : 'text-pink-400'
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-pink-600 dark:text-pink-400'
                 }`}
               >
                 {player.name}
               </span>
-              <PartnerDot player={player} allPlayers={Array.from(playersMap.values())} size="sm" />
+              <PartnerDot player={player} allPlayers={resolvedAllPlayers} size="sm" />
               {isDuplicate && (
                 <span title="다른 코트와 중복 배정됨 (클릭하여 교체)" className="inline-flex shrink-0">
-                  <AlertTriangle className="w-3.5 h-3.5 text-orange-400 shrink-0 animate-pulse" />
+                  <AlertTriangle className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0 animate-pulse" />
                 </span>
               )}
               {isResting && (
                 <span
                   title="현재 휴식중 상태인 선수입니다"
-                  className="inline-flex items-center justify-center p-1 rounded-md bg-amber-500/25 border border-amber-400/80 text-amber-300 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.5)] shrink-0"
+                  className="inline-flex items-center justify-center p-1 rounded-md bg-amber-500/25 border border-amber-400/80 text-amber-700 dark:text-amber-300 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.5)] shrink-0"
                 >
-                  <Coffee className="w-3 h-3 text-amber-400 shrink-0" />
+                  <Coffee className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                 </span>
               )}
               {isLesson && (
                 <span
                   title="현재 레슨중 상태인 선수입니다"
-                  className="inline-flex items-center justify-center p-1 rounded-md bg-indigo-500/25 border border-indigo-400/80 text-indigo-300 animate-pulse shadow-[0_0_8px_rgba(129,140,248,0.5)] shrink-0"
+                  className="inline-flex items-center justify-center p-1 rounded-md bg-indigo-500/25 border border-indigo-400/80 text-indigo-700 dark:text-indigo-300 animate-pulse shadow-[0_0_8px_rgba(129,140,248,0.5)] shrink-0"
                 >
-                  <GraduationCap className="w-3 h-3 text-indigo-300 shrink-0" />
+                  <GraduationCap className="w-3 h-3 text-indigo-700 dark:text-indigo-300 shrink-0" />
                 </span>
               )}
               {isLastMatchActive && (
                 <span
                   title="마지막판(막판) 상태인 선수입니다"
-                  className="inline-flex items-center justify-center p-1 rounded-md bg-rose-500/25 border border-rose-400/80 text-rose-300 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.5)] shrink-0"
+                  className="inline-flex items-center justify-center p-1 rounded-md bg-rose-500/25 border border-rose-400/80 text-rose-700 dark:text-rose-300 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.5)] shrink-0"
                 >
-                  <Flag className="w-3 h-3 text-rose-300 shrink-0" />
+                  <Flag className="w-3 h-3 text-rose-700 dark:text-rose-300 shrink-0" />
                 </span>
               )}
               {isLastMatchDone && (
                 <span
                   title="마지막판 경기를 완료하여 퇴장 상태인 선수입니다"
-                  className="inline-flex items-center justify-center p-1 rounded-md bg-slate-800/90 border border-slate-400/70 text-slate-200 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
+                  className="inline-flex items-center justify-center p-1 rounded-md bg-slate-100/90 dark:bg-slate-800/90 border border-slate-400/70 text-slate-800 dark:text-slate-200 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
                 >
-                  <DoorOpen className="w-3 h-3 text-slate-200 shrink-0" />
+                  <DoorOpen className="w-3 h-3 text-slate-800 dark:text-slate-200 shrink-0" />
                 </span>
               )}
             </div>
@@ -359,27 +491,32 @@ export const CourtCard: React.FC<CourtCardProps> = ({
           </div>
 
           {(() => {
-            const activeCount = (activeMatches || []).filter(
-              (m) =>
-                m.teamA.player1Id === player.id ||
-                m.teamA.player2Id === player.id ||
-                m.teamB.player1Id === player.id ||
-                m.teamB.player2Id === player.id
-            ).length;
+            const precomputed = playerMatchStatsMap?.get(player.id);
+            const activeCount = playerMatchStatsMap
+              ? precomputed?.activeCount ?? 0
+              : (activeMatches || []).filter(
+                  (m) =>
+                    m.teamA.player1Id === player.id ||
+                    m.teamA.player2Id === player.id ||
+                    m.teamB.player1Id === player.id ||
+                    m.teamB.player2Id === player.id
+                ).length;
 
-            const queuedCount = (queuedMatches || []).filter(
-              (m) =>
-                m.teamA.player1Id === player.id ||
-                m.teamA.player2Id === player.id ||
-                m.teamB.player1Id === player.id ||
-                m.teamB.player2Id === player.id
-            ).length;
+            const queuedCount = playerMatchStatsMap
+              ? precomputed?.queuedCount ?? 0
+              : (queuedMatches || []).filter(
+                  (m) =>
+                    m.teamA.player1Id === player.id ||
+                    m.teamA.player2Id === player.id ||
+                    m.teamB.player1Id === player.id ||
+                    m.teamB.player2Id === player.id
+                ).length;
 
             const totalAssigned = player.gamesPlayed + activeCount + queuedCount;
 
             return (
-              <div className="mt-2 flex items-center justify-start text-[11px] text-slate-300 font-mono tabular-nums whitespace-nowrap overflow-hidden w-full">
-                <span className="font-medium text-slate-300">
+              <div className="mt-2 flex items-center justify-start text-[11px] text-slate-700 dark:text-slate-300 font-mono tabular-nums whitespace-nowrap overflow-hidden w-full">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
                   배정 {totalAssigned} / 진행 {player.gamesPlayed}
                 </span>
               </div>
@@ -410,18 +547,31 @@ export const CourtCard: React.FC<CourtCardProps> = ({
   });
   const hasDuplicate = duplicateCourtPlayers.length > 0;
 
+  const isYellowBlinking = !isCompleted && (isAssignHighlighted || isVoiceActive);
+
   return (
     <div
-      className={`relative rounded-2xl border transition-all overflow-hidden bg-slate-900/60 backdrop-blur-sm ${
+      data-court-yellow-blink={
+        isYellowBlinking ? (isVoiceActive ? 'voice' : 'assign') : undefined
+      }
+      className={`relative rounded-2xl border transition-colors overflow-hidden bg-white/95 dark:bg-slate-900/95 [contain:layout_style] ${
         hasDuplicate
           ? 'border-orange-500 ring-2 ring-orange-500 shadow-xl shadow-orange-500/25'
           : isCompleted
-          ? 'border-slate-800 opacity-80'
-          : 'border-slate-700/80 shadow-lg shadow-black/20 hover:border-emerald-500/50'
+          ? 'border-slate-200 dark:border-slate-800 opacity-80'
+          : 'border-slate-300/80 dark:border-slate-700/80 shadow-lg shadow-slate-900/10 dark:shadow-black/20 hover:border-emerald-500/50'
       }`}
     >
+      {/* Interior-Only Yellow Blink Overlay (테두리 발광 없이 박스 내부에서만 깜빡이며 헤더·완료버튼·설정은 위 레이어 유지) */}
+      {isYellowBlinking && (
+        <div
+          aria-hidden="true"
+          data-court-yellow-blink-overlay="true"
+          className="absolute inset-0 z-[15] court-yellow-blink-overlay"
+        />
+      )}
       {/* Unified Single-Row Header on Mobile: Court Title + Turn + Cone Sequence + Actions */}
-      <div className="px-3 sm:px-4 h-[42px] bg-slate-800/80 border-b border-slate-700/70 flex items-center justify-between gap-1.5 sm:gap-2 overflow-x-auto touch-manipulation no-scrollbar relative z-30">
+      <div className="px-3 sm:px-4 h-[42px] bg-slate-100/80 dark:bg-slate-800/80 border-b border-slate-300/70 dark:border-slate-700/70 flex items-center justify-between gap-1.5 sm:gap-2 overflow-x-auto touch-manipulation no-scrollbar relative z-30">
         {/* Left: Court Name + Turn status + Cone sequence (Strictly 1 line) */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           {/* Active Cone & Court Name */}
@@ -431,39 +581,90 @@ export const CourtCard: React.FC<CourtCardProps> = ({
               courtNumber={court?.courtNumber ?? match.courtNumber}
               courtName={court?.name || match.courtName}
               onRenameCourt={onRenameCourt}
+              isNumberPickerOpen={showNumberPicker}
+              badgeContainerRef={titleBadgeRef}
+              onToggleNumberPicker={() => {
+                setShowConeSettings(false);
+                setShowNumberPicker((prev) => !prev);
+              }}
             />
           </div>
 
           {/* Inline Cone Sequence Order (꼬깔 3개 이후부터 좌우 스크롤, 스크롤바 및 <,> 버튼 숨김) */}
-          <div className="flex items-center gap-1 text-[10px] text-slate-400 pl-1.5 border-l border-slate-700/80 shrink-0">
+          <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400 pl-1.5 border-l border-slate-300/80 dark:border-slate-700/80 shrink-0">
             <HeaderConeScroll cones={cones} currentIdx={currentIdx} />
           </div>
         </div>
 
-        {/* Right: 경기 진행 시간 (설정 버튼 왼쪽에 밀착) + 설정 버튼 */}
+        {/* Right: 음성 안내 버튼 + 경기 진행 시간 + 설정 버튼 */}
         <div className="flex items-center gap-1.5 ml-auto shrink-0">
-          <span
-            title="현재 코트 경기 진행 시간 (분:초)"
-            className="px-1.5 py-0.5 rounded bg-slate-900/90 border border-emerald-500/35 text-emerald-300 font-mono font-bold text-[10px] sm:text-[11px] tabular-nums tracking-tight inline-flex items-center gap-1 shrink-0"
+          <button
+            type="button"
+            onClick={handleToggleVoiceAnnouncement}
+            aria-label={
+              !isLoggedIn
+                ? '입장 안내 음성 (로그인 후 이용 가능)'
+                : isVoiceActive
+                ? '입장 안내 음성 중지'
+                : `입장 안내 음성 재생: ${announcementPreview}`
+            }
+            aria-pressed={isLoggedIn ? isVoiceActive : false}
+            aria-disabled={!isLoggedIn}
+            data-locked-voice={!isLoggedIn ? 'true' : undefined}
+            title={
+              !isLoggedIn
+                ? '로그인 후 이용할 수 있습니다.'
+                : isLoadingVoice
+                ? '부드러운 안내 음성 준비 중... (클릭 시 취소)'
+                : isSpeaking
+                ? '클릭하여 음성 안내 중지'
+                : `음성 안내: ${announcementPreview}`
+            }
+            className={`h-[22px] px-1.5 rounded border inline-flex items-center justify-center gap-0.5 transition-all cursor-pointer shrink-0 active:scale-95 ${
+              !isLoggedIn
+                ? 'bg-slate-200/80 dark:bg-slate-800/80 border-slate-300/90 dark:border-slate-700/90 text-slate-500 dark:text-slate-400 hover:border-amber-400/60'
+                : isSpeaking
+                ? 'bg-sky-500 border-sky-300 text-slate-950 shadow-sm shadow-sky-500/40 animate-pulse'
+                : isLoadingVoice
+                ? 'bg-sky-500/25 border-sky-400/70 text-sky-800 dark:text-sky-200'
+                : 'bg-white/90 dark:bg-slate-900/90 border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 hover:border-sky-400/70 hover:text-sky-800 dark:hover:text-sky-200'
+            }`}
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-            <span>{formattedElapsed}</span>
-          </span>
+            {!isLoggedIn ? (
+              <>
+                <Volume2 className="w-3 h-3 shrink-0 opacity-65" />
+                <Lock className="w-2.5 h-2.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              </>
+            ) : isLoadingVoice ? (
+              <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
+            ) : (
+              <Volume2 className="w-3 h-3 shrink-0" />
+            )}
+          </button>
+          <CourtElapsedTimer
+            startedAt={match.startedAt}
+            resetKey={match.id}
+            isCompleted={match.status === 'completed'}
+            completedAt={match.completedAt}
+            variant="emerald"
+            title="현재 코트 경기 진행 시간 (분:초)"
+          />
           {court && onUpdateCones && (
             <button
               ref={settingsButtonRef}
               onClick={(e) => {
                 e.stopPropagation();
+                setShowNumberPicker(false);
                 setShowConeSettings(!showConeSettings);
               }}
               title="꼬깔 순서 및 추가 설정"
               className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors cursor-pointer flex items-center gap-1 border shrink-0 ${
                 showConeSettings
-                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                  : 'bg-slate-800/90 border-slate-700/80 text-slate-300 hover:text-white hover:bg-slate-700/80'
+                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100/90 dark:bg-slate-800/90 border-slate-300/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-300/80 dark:hover:bg-slate-700/80'
               }`}
             >
-              <Settings2 className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
+              <Settings2 className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               <span>설정</span>
             </button>
           )}
@@ -472,9 +673,9 @@ export const CourtCard: React.FC<CourtCardProps> = ({
 
       {/* Warning Alert if any player on this court is duplicated on another active court */}
       {hasDuplicate && (
-        <div className="px-3.5 py-2.5 bg-orange-500/25 border-b-2 border-orange-500 text-orange-200 text-xs font-bold flex flex-wrap items-center justify-between gap-2 animate-pulse shadow-md shadow-orange-500/25">
+        <div className="px-3.5 py-2.5 bg-orange-500/25 border-b-2 border-orange-500 text-orange-800 dark:text-orange-200 text-xs font-bold flex flex-wrap items-center justify-between gap-2 animate-pulse shadow-md shadow-orange-500/25">
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-orange-400 shrink-0 animate-bounce" />
+            <AlertTriangle className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0 animate-bounce" />
             <span className="leading-tight">
               ⚠️ 타 선수와 교체
             </span>
@@ -490,6 +691,19 @@ export const CourtCard: React.FC<CourtCardProps> = ({
             선수 교체하기
           </button>
         </div>
+      )}
+
+      {/* In-court Court Number Picker Panel (1~20 선택) */}
+      {onRenameCourt && (
+        <CourtNumberPickerPanel
+          isOpen={showNumberPicker}
+          courtNumber={court?.courtNumber ?? match.courtNumber}
+          courtName={court?.name || match.courtName}
+          otherUsedCourtNumbers={otherUsedCourtNumbers}
+          triggerRef={titleBadgeRef}
+          onSelectCourtNumber={onRenameCourt}
+          onClose={() => setShowNumberPicker(false)}
+        />
       )}
 
       {/* Backdrop for closing settings when clicking/touching outside within court card */}
@@ -508,11 +722,11 @@ export const CourtCard: React.FC<CourtCardProps> = ({
         <div
           ref={settingsPanelRef}
           onClick={(e) => e.stopPropagation()}
-          className="absolute inset-x-0 top-[42px] bottom-0 z-30 overflow-y-auto p-3.5 bg-slate-950/95 backdrop-blur-md space-y-2.5 animate-in fade-in duration-150 rounded-b-2xl border-t border-slate-800"
+          className="absolute inset-x-0 top-[42px] bottom-0 z-30 overflow-y-auto p-3.5 bg-slate-100/95 dark:bg-slate-950/95 backdrop-blur-md space-y-2.5 animate-in fade-in duration-150 rounded-b-2xl border-t border-slate-200 dark:border-slate-800"
         >
           <div className="flex items-center justify-between text-xs">
-            <span className="font-bold text-white flex items-center gap-1.5">
-              <Settings2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Settings2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>{courtDisplayName} 꼬깔(턴) 순서 설정</span>
             </span>
             {onRemoveCourt && (
@@ -524,10 +738,10 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                   setShowConeSettings(false);
                   onRemoveCourt(court?.courtNumber ?? match.courtNumber);
                 }}
-                className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 hover:text-rose-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer active:scale-95 shrink-0"
+                className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-700 dark:text-rose-300 hover:text-rose-800 dark:hover:text-rose-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer active:scale-95 shrink-0"
                 title="코트 삭제 - 배정된 경기는 완료 처리되어 대진 기록에 보존됩니다"
               >
-                <Trash2 className="w-3 h-3 text-rose-400 shrink-0" />
+                <Trash2 className="w-3 h-3 text-rose-600 dark:text-rose-400 shrink-0" />
                 <span>코트 삭제</span>
               </button>
             )}
@@ -545,13 +759,13 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                   key={cone.id || idx}
                   className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-xs shrink-0 ${
                     isActive
-                      ? 'bg-slate-800 border-emerald-400/70 text-white shadow-sm'
-                      : 'bg-slate-900 border-slate-800 text-slate-300'
+                      ? 'bg-slate-100 dark:bg-slate-800 border-emerald-400/70 text-slate-900 dark:text-white shadow-sm'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                   }`}
                 >
                   <ConeIcon color={cone.color} size="xs" isActive={isActive} />
                   {isActive && (
-                    <span className="text-[9px] px-1 bg-emerald-500/20 text-emerald-300 rounded font-bold shrink-0">
+                    <span className="text-[9px] px-1 bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 rounded font-bold shrink-0">
                       현재
                     </span>
                   )}
@@ -559,7 +773,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                     <button
                       onClick={() => handleRemoveCone(idx)}
                       title="꼬깔 제거"
-                      className="ml-0.5 text-slate-500 hover:text-rose-400 cursor-pointer p-0.5 shrink-0"
+                      className="ml-0.5 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer p-0.5 shrink-0"
                     >
                       <Trash2 className="w-2.5 h-2.5" />
                     </button>
@@ -570,17 +784,17 @@ export const CourtCard: React.FC<CourtCardProps> = ({
           </DragScrollContainer>
 
           {/* Add Cone Buttons */}
-          <div className="flex items-center gap-2 pt-1 border-t border-slate-800/80">
+          <div className="flex items-center gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-800/80">
             <button
               onClick={() => handleAddCone('red')}
-              className="flex-1 py-1.5 px-2 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 font-semibold text-xs rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors"
+              className="flex-1 py-1.5 px-2 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-black dark:text-white font-semibold text-xs rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors"
             >
               <ConeIcon color="red" size="xs" />
               <span>+ 빨간 꼬깔 (우리클럽)</span>
             </button>
             <button
               onClick={() => handleAddCone('gray')}
-              className="flex-1 py-1.5 px-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold text-xs rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors"
+              className="flex-1 py-1.5 px-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 text-black dark:text-white font-semibold text-xs rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors"
             >
               <ConeIcon color="gray" size="xs" />
               <span>+ 회색 꼬깔 (다른클럽)</span>
@@ -589,7 +803,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
 
           {/* Revert to Previous Match Team Button (전 경기 팀으로 되돌리기 - 항상 활성화) */}
           {onRevertPreviousMatch && court && (
-            <div className="pt-2 border-t border-slate-800">
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => {
@@ -597,7 +811,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                   onRevertPreviousMatch(court.courtNumber);
                   setShowConeSettings(false);
                 }}
-                className="w-full py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 shadow-sm active:scale-98"
+                className="w-full py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-black dark:text-white shadow-sm active:scale-98"
                 title={
                   hasPreviousMatch
                     ? '해당 코트의 직전 경기 팀으로 되돌리고 꼬깔과 대진기록을 복원합니다'
@@ -607,7 +821,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                 <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                 <span>전 경기 팀으로 되돌리기</span>
                 {previousMatchSummary && (
-                  <span className="text-[10px] font-normal text-amber-400/90 truncate max-w-[150px]">
+                  <span className="text-[10px] font-normal text-black dark:text-white truncate max-w-[150px]">
                     ({previousMatchSummary})
                   </span>
                 )}
@@ -617,7 +831,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
         </div>
       )}
       {/* Participants List (Clean 2x2 Grid: 가로두줄 세로두줄 고정 + 정중앙 동그라미 완료 버튼) */}
-      <div className="p-3 sm:p-4 bg-gradient-to-b from-slate-900/40 via-slate-950/40 to-slate-950/80">
+      <div className="p-3 sm:p-4 bg-gradient-to-b from-white/40 dark:from-slate-900/40 via-slate-100/40 dark:via-slate-950/40 to-slate-100/80 dark:to-slate-950/80">
         <div className="relative grid grid-cols-2 gap-2 sm:gap-2.5">
           {courtPlayers.map((item, idx) =>
             renderPlayerItem(item.player, item.team, item.slot, idx)
@@ -646,7 +860,7 @@ export const CourtCard: React.FC<CourtCardProps> = ({
                   onResetMatch(match.id);
                 }}
                 title="다시 진행"
-                className="pointer-events-auto w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-slate-800 hover:bg-slate-700 active:scale-90 text-slate-200 font-bold text-[10px] sm:text-[11px] shadow-lg border-2 border-slate-950 ring-1 ring-slate-600 transition-all flex items-center justify-center leading-tight text-center cursor-pointer select-none"
+                className="pointer-events-auto w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 active:scale-90 text-slate-800 dark:text-slate-200 font-bold text-[10px] sm:text-[11px] shadow-lg border-2 border-slate-950 ring-1 ring-slate-600 transition-all flex items-center justify-center leading-tight text-center cursor-pointer select-none"
               >
                 <span>다시<br />진행</span>
               </button>
@@ -656,4 +870,6 @@ export const CourtCard: React.FC<CourtCardProps> = ({
       </div>
     </div>
   );
-};
+});
+
+CourtCard.displayName = 'CourtCard';

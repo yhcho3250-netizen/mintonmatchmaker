@@ -36,11 +36,25 @@ export const DEVICE_STORAGE_KEYS = {
 
 type DeviceStorageSnapshot = Record<string, string>;
 type HydrationListener = (restoredKeys: Record<string, string>) => void;
+type ChangeListener = (key: string) => void;
 
 const memoryCache: Map<string, string> = new Map();
 const bootLocalSnapshot: Map<string, string> = new Map();
 const userModifiedKeys: Set<string> = new Set();
 const hydrationListeners: Set<HydrationListener> = new Set();
+const changeListeners: Set<ChangeListener> = new Set();
+let isApplyingRemoteSnapshot = false;
+let isIsolatedGuestSession = false;
+
+export function runWithoutCloudChangeNotifications<T>(fn: () => T): T {
+  const prev = isApplyingRemoteSnapshot;
+  isApplyingRemoteSnapshot = true;
+  try {
+    return fn();
+  } finally {
+    isApplyingRemoteSnapshot = prev;
+  }
+}
 
 // 앱 최초 로드 시점(React 마운트 useEffect 실행 전)의 실제 localStorage 스냅샷 기록
 try {
@@ -244,6 +258,9 @@ export function getDeviceStorageItem(key: string): string | null {
   if (memoryCache.has(key)) {
     return memoryCache.get(key) ?? null;
   }
+  if (isIsolatedGuestSession) {
+    return null;
+  }
   try {
     const val = localStorage.getItem(key);
     if (val !== null) {
@@ -260,6 +277,7 @@ export function getDeviceStorageItem(key: string): string | null {
  * 기기 내부 로컬 저장소에 값 저장 (메모리 + localStorage + IndexedDB + 기기 내부 OPFS 파일 동시 기록)
  */
 export function setDeviceStorageItem(key: string, value: string): void {
+  const prevValue = memoryCache.get(key);
   const isInitialMountEmptyWrite =
     !isHydrated &&
     !bootLocalSnapshot.has(key) &&
@@ -272,17 +290,30 @@ export function setDeviceStorageItem(key: string, value: string): void {
   }
 
   memoryCache.set(key, value);
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // quota or private mode fallback: memoryCache + IndexedDB + OPFS still store it
+  if (!isIsolatedGuestSession) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // quota or private mode fallback: memoryCache + IndexedDB + OPFS still store it
+    }
   }
 
   // 앱 최초 마운트 시 localStorage가 비어 있어 기본 빈 배열('[]')이 기록되는 경우에는
   // initializeDeviceStorage가 IndexedDB 백업 본을 먼저 읽어 복원할 수 있도록 덮어쓰기 보류
   if (!isInitialMountEmptyWrite) {
-    void idbSetItem(key, value);
-    scheduleOpfsWriteSnapshot();
+    if (!isIsolatedGuestSession) {
+      void idbSetItem(key, value);
+      scheduleOpfsWriteSnapshot();
+    }
+    if (!isApplyingRemoteSnapshot && prevValue !== value) {
+      changeListeners.forEach((listener) => {
+        try {
+          listener(key);
+        } catch {
+          // ignore
+        }
+      });
+    }
   }
 }
 
@@ -290,16 +321,28 @@ export function setDeviceStorageItem(key: string, value: string): void {
  * 기기 내부 로컬 저장소에서 키 삭제
  */
 export function removeDeviceStorageItem(key: string): void {
+  const hadKey = memoryCache.has(key);
   userModifiedKeys.add(key);
   bootLocalSnapshot.delete(key);
   memoryCache.delete(key);
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    // ignore
+  if (!isIsolatedGuestSession) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+    void idbRemoveItem(key);
+    scheduleOpfsWriteSnapshot();
   }
-  void idbRemoveItem(key);
-  scheduleOpfsWriteSnapshot();
+  if (!isApplyingRemoteSnapshot && hadKey) {
+    changeListeners.forEach((listener) => {
+      try {
+        listener(key);
+      } catch {
+        // ignore
+      }
+    });
+  }
 }
 
 /**
@@ -323,6 +366,11 @@ export function markKeysAsExplicitlyReset(keys: string[]): void {
  */
 export async function initializeDeviceStorage(): Promise<Record<string, string>> {
   void requestDevicePersistentStorage();
+
+  if (isIsolatedGuestSession) {
+    isHydrated = true;
+    return {};
+  }
 
   const allKnownKeys = Object.values(DEVICE_STORAGE_KEYS);
 
@@ -429,8 +477,326 @@ export function subscribeDeviceStorageHydration(listener: HydrationListener): ()
   };
 }
 
+/**
+ * 기기 내부 로컬 저장소 데이터 변경 이벤트 구독 (로그인 계정 실시간 클라우드 동기화용)
+ */
+export function subscribeDeviceStorageChange(listener: ChangeListener): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
 export function isDeviceStorageHydrated(): boolean {
   return isHydrated;
+}
+
+const DEFAULT_GUEST_OPTIONS_JSON = JSON.stringify({
+  mode: 'balanced',
+  genderPriority: 'none',
+  courtCount: 2,
+  avoidConsecutiveRests: false,
+  avoidDuplicatePartners: false,
+});
+
+const EMPTY_ARRAY_STORAGE_KEYS = new Set<string>([
+  DEVICE_STORAGE_KEYS.PLAYERS,
+  DEVICE_STORAGE_KEYS.COURTS,
+  DEVICE_STORAGE_KEYS.MATCHES,
+  DEVICE_STORAGE_KEYS.QUEUED,
+  DEVICE_STORAGE_KEYS.HISTORY,
+  DEVICE_STORAGE_KEYS.MASTER_MEMBERS,
+]);
+
+const EMPTY_OBJECT_STORAGE_KEYS = new Set<string>([
+  DEVICE_STORAGE_KEYS.ARCHIVED_PLAYERS,
+  DEVICE_STORAGE_KEYS.WORKOUT_RECORDS,
+  DEVICE_STORAGE_KEYS.PRE_MIDNIGHT_RECORDS,
+]);
+
+const REMOVABLE_SESSION_STORAGE_KEYS = new Set<string>([
+  DEVICE_STORAGE_KEYS.TODAY_LIVE_STASH,
+  DEVICE_STORAGE_KEYS.VIEWING_WORKOUT_DATE,
+  DEVICE_STORAGE_KEYS.FOUR_AM_STATE,
+]);
+
+/**
+ * 현재 앱 전체 DB 스냅샷 읽기 (계정별 실시간 동기화 저장용)
+ */
+export function getDeviceStorageSnapshot(): Record<string, string> {
+  const snapshot: Record<string, string> = {};
+  for (const key of Object.values(DEVICE_STORAGE_KEYS)) {
+    const val = getDeviceStorageItem(key);
+    if (val !== null) {
+      snapshot[key] = val;
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * 원격(로그인 계정 DB) 스냅샷을 로컬 저장소 전체 계층에 반영하고 React 전 메뉴에 즉시 하이드레이션
+ * - forceNotifyAll이 false이면 실제로 값이 변경된 키만 React에 전달하여 불필요한 리렌더·선택 초기화를 방지
+ * - skipKeys에 지정된 키(로컬 미전송 변경본)는 원격 값으로 덮어쓰지 않고 보존
+ */
+export function applyDeviceStorageSnapshot(
+  snapshot: Record<string, string>,
+  options?: {
+    replaceMissingWithEmpty?: boolean;
+    skipKeys?: ReadonlySet<string>;
+    forceNotifyAll?: boolean;
+    memoryOnly?: boolean;
+  }
+): string[] {
+  const replaceMissingWithEmpty = Boolean(options?.replaceMissingWithEmpty);
+  const skipKeys = options?.skipKeys;
+  const forceNotifyAll = Boolean(options?.forceNotifyAll);
+  const memoryOnly = Boolean(options?.memoryOnly);
+  const restoredForApp: Record<string, string> = {};
+
+  if (!memoryOnly) {
+    isIsolatedGuestSession = false;
+  } else {
+    isIsolatedGuestSession = true;
+  }
+
+  isApplyingRemoteSnapshot = true;
+  try {
+    for (const key of Object.values(DEVICE_STORAGE_KEYS)) {
+      if (skipKeys && skipKeys.has(key)) {
+        continue;
+      }
+
+      const prevValue = memoryCache.get(key);
+      const hadPrevKey = memoryCache.has(key);
+
+      if (key in snapshot && typeof snapshot[key] === 'string') {
+        const val = snapshot[key];
+        const changed = prevValue !== val;
+        userModifiedKeys.add(key);
+        bootLocalSnapshot.set(key, val);
+        memoryCache.set(key, val);
+        if (!memoryOnly) {
+          try {
+            localStorage.setItem(key, val);
+          } catch {
+            // ignore
+          }
+          if (changed || forceNotifyAll) {
+            void idbSetItem(key, val);
+          }
+        }
+        if (changed || forceNotifyAll) {
+          restoredForApp[key] = val;
+        }
+      } else if (replaceMissingWithEmpty) {
+        if (REMOVABLE_SESSION_STORAGE_KEYS.has(key)) {
+          userModifiedKeys.add(key);
+          bootLocalSnapshot.delete(key);
+          memoryCache.delete(key);
+          if (!memoryOnly) {
+            try {
+              localStorage.removeItem(key);
+            } catch {
+              // ignore
+            }
+            if (hadPrevKey || forceNotifyAll) {
+              void idbRemoveItem(key);
+            }
+          }
+          if (hadPrevKey || forceNotifyAll) {
+            restoredForApp[key] = '';
+          }
+        } else {
+          let fallbackVal = '';
+          if (EMPTY_ARRAY_STORAGE_KEYS.has(key)) {
+            fallbackVal = '[]';
+          } else if (EMPTY_OBJECT_STORAGE_KEYS.has(key)) {
+            fallbackVal = '{}';
+          } else if (key === DEVICE_STORAGE_KEYS.MEETUP_NAME) {
+            fallbackVal = '🏸 배드민턴 클럽 정기 모임';
+          } else if (key === DEVICE_STORAGE_KEYS.OPTIONS) {
+            fallbackVal = DEFAULT_GUEST_OPTIONS_JSON;
+          } else if (key === DEVICE_STORAGE_KEYS.CONE_CHECK_ENABLED) {
+            fallbackVal = 'true';
+          } else if (key === DEVICE_STORAGE_KEYS.BULK_ATTENDANCE_CHECK_ENABLED) {
+            fallbackVal = 'true';
+          } else if (key === DEVICE_STORAGE_KEYS.COURT_SCROLL_MODE) {
+            fallbackVal = 'true';
+          } else if (key === DEVICE_STORAGE_KEYS.SOUND_ENABLED) {
+            fallbackVal = 'true';
+          }
+
+          if (fallbackVal !== '') {
+            const changed = prevValue !== fallbackVal;
+            userModifiedKeys.add(key);
+            bootLocalSnapshot.set(key, fallbackVal);
+            memoryCache.set(key, fallbackVal);
+            if (!memoryOnly) {
+              try {
+                localStorage.setItem(key, fallbackVal);
+              } catch {
+                // ignore
+              }
+              if (changed || forceNotifyAll) {
+                void idbSetItem(key, fallbackVal);
+              }
+            }
+            if (changed || forceNotifyAll) {
+              restoredForApp[key] = fallbackVal;
+            }
+          }
+        }
+      }
+    }
+
+    const changedKeys = Object.keys(restoredForApp);
+    if (!memoryOnly && (changedKeys.length > 0 || forceNotifyAll)) {
+      scheduleOpfsWriteSnapshot();
+    }
+    isHydrated = true;
+
+    if (changedKeys.length > 0) {
+      hydrationListeners.forEach((listener) => {
+        try {
+          listener(restoredForApp);
+        } catch {
+          // ignore
+        }
+      });
+    }
+    return changedKeys;
+  } finally {
+    isApplyingRemoteSnapshot = false;
+  }
+}
+
+/**
+ * 실시간 멀티 기기 동기화 델타(변경된 일부 키만)를 로컬 저장소에 즉시 반영하고 해당 키만 React에 전달
+ * - isApplyingRemoteSnapshot 가드로 에코(무한 루프) 원천 차단
+ * - skipKeys에 지정된 키(로컬 미전송 편집본)는 덮어쓰지 않고 보존
+ */
+export function applyDeviceStorageDelta(
+  patch: Record<string, string>,
+  deletedKeys: string[] = [],
+  options?: {
+    skipKeys?: ReadonlySet<string>;
+  }
+): string[] {
+  const skipKeys = options?.skipKeys;
+  const knownKeys = new Set<string>(Object.values(DEVICE_STORAGE_KEYS));
+  const restoredForApp: Record<string, string> = {};
+
+  isIsolatedGuestSession = false;
+  isApplyingRemoteSnapshot = true;
+  try {
+    for (const [key, val] of Object.entries(patch)) {
+      if (!knownKeys.has(key) || typeof val !== 'string') continue;
+      if (skipKeys && skipKeys.has(key)) continue;
+
+      const prevValue = memoryCache.get(key);
+      if (prevValue === val) continue;
+
+      userModifiedKeys.add(key);
+      bootLocalSnapshot.set(key, val);
+      memoryCache.set(key, val);
+      try {
+        localStorage.setItem(key, val);
+      } catch {
+        // ignore
+      }
+      void idbSetItem(key, val);
+      restoredForApp[key] = val;
+    }
+
+    for (const key of deletedKeys) {
+      if (!knownKeys.has(key)) continue;
+      if (skipKeys && skipKeys.has(key)) continue;
+
+      const hadPrevKey = memoryCache.has(key);
+      const prevValue = memoryCache.get(key);
+
+      if (REMOVABLE_SESSION_STORAGE_KEYS.has(key)) {
+        userModifiedKeys.add(key);
+        bootLocalSnapshot.delete(key);
+        memoryCache.delete(key);
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
+        if (hadPrevKey) {
+          void idbRemoveItem(key);
+          restoredForApp[key] = '';
+        }
+      } else {
+        let fallbackVal = '';
+        if (EMPTY_ARRAY_STORAGE_KEYS.has(key)) {
+          fallbackVal = '[]';
+        } else if (EMPTY_OBJECT_STORAGE_KEYS.has(key)) {
+          fallbackVal = '{}';
+        } else if (key === DEVICE_STORAGE_KEYS.MEETUP_NAME) {
+          fallbackVal = '🏸 배드민턴 클럽 정기 모임';
+        } else if (key === DEVICE_STORAGE_KEYS.OPTIONS) {
+          fallbackVal = DEFAULT_GUEST_OPTIONS_JSON;
+        } else if (
+          key === DEVICE_STORAGE_KEYS.CONE_CHECK_ENABLED ||
+          key === DEVICE_STORAGE_KEYS.BULK_ATTENDANCE_CHECK_ENABLED ||
+          key === DEVICE_STORAGE_KEYS.COURT_SCROLL_MODE ||
+          key === DEVICE_STORAGE_KEYS.SOUND_ENABLED
+        ) {
+          fallbackVal = 'true';
+        }
+
+        if (fallbackVal !== '' && prevValue !== fallbackVal) {
+          userModifiedKeys.add(key);
+          bootLocalSnapshot.set(key, fallbackVal);
+          memoryCache.set(key, fallbackVal);
+          try {
+            localStorage.setItem(key, fallbackVal);
+          } catch {
+            // ignore
+          }
+          void idbSetItem(key, fallbackVal);
+          restoredForApp[key] = fallbackVal;
+        }
+      }
+    }
+
+    const changedKeys = Object.keys(restoredForApp);
+    if (changedKeys.length > 0) {
+      scheduleOpfsWriteSnapshot();
+      isHydrated = true;
+      hydrationListeners.forEach((listener) => {
+        try {
+          listener(restoredForApp);
+        } catch {
+          // ignore
+        }
+      });
+    }
+    return changedKeys;
+  } finally {
+    isApplyingRemoteSnapshot = false;
+  }
+}
+
+/**
+ * 로그아웃 시 이전 로그인 계정의 데이터를 로컬에서 완전히 비우고 깨끗한 비로그인 상태로 전환
+ */
+export function resetLocalStorageForGuestSession(): void {
+  applyDeviceStorageSnapshot({}, { replaceMissingWithEmpty: true, forceNotifyAll: true });
+}
+
+/**
+ * 같은 브라우저의 다른 탭이 여전히 로그인 중인 경우, 공유 로컬 저장소를 건드리지 않고 현재 탭의 메모리만 깨끗한 게스트 상태로 초기화
+ */
+export function resetMemoryOnlyForGuestSession(): void {
+  applyDeviceStorageSnapshot({}, {
+    replaceMissingWithEmpty: true,
+    forceNotifyAll: true,
+    memoryOnly: true,
+  });
 }
 
 function formatLocalDateString(date: Date = new Date()): string {
@@ -464,6 +830,7 @@ function sanitizeMasterMembersArray(rawList: unknown[]): Array<{
   gender: 'M' | 'F';
   tier: 'S' | 'A' | 'B' | 'C' | 'D' | 'Beginner';
   registeredAt: number;
+  excludedMemberIds?: string[];
 }> {
   const result: Array<{
     id: string;
@@ -471,6 +838,7 @@ function sanitizeMasterMembersArray(rawList: unknown[]): Array<{
     gender: 'M' | 'F';
     tier: 'S' | 'A' | 'B' | 'C' | 'D' | 'Beginner';
     registeredAt: number;
+    excludedMemberIds?: string[];
   }> = [];
   const usedIds = new Set<string>();
   const usedCompositeKeys = new Set<string>();
@@ -510,12 +878,23 @@ function sanitizeMasterMembersArray(rawList: unknown[]): Array<{
         ? obj.registeredAt
         : nowMs + idx;
 
+    const excludedMemberIds = Array.isArray(obj.excludedMemberIds)
+      ? Array.from(
+          new Set(
+            obj.excludedMemberIds
+              .filter((eid): eid is string => typeof eid === 'string' && eid.trim().length > 0 && eid.trim() !== id)
+              .map((eid) => eid.trim())
+          )
+        ).slice(0, 50)
+      : [];
+
     result.push({
       id,
       name: rawName,
       gender,
       tier,
       registeredAt,
+      ...(excludedMemberIds.length > 0 ? { excludedMemberIds } : {}),
     });
   });
 
@@ -528,15 +907,23 @@ function sanitizeMasterMembersArray(rawList: unknown[]): Array<{
   });
 }
 
+export interface BackupAccountMetadata {
+  userId?: string;
+  displayName?: string;
+  identifier?: string;
+}
+
 /**
  * 백업 JSON 페이로드 생성 (테스트 및 파일 내보내기 공용)
  */
 export function buildDeviceBackupPayload(
-  overrides?: Partial<Record<string, unknown>>
+  overrides?: Partial<Record<string, unknown>>,
+  account?: BackupAccountMetadata
 ): {
   app: string;
   version: number;
   exportedAt: string;
+  account?: BackupAccountMetadata;
   data: Record<string, unknown>;
 } {
   const dataMap: Record<string, unknown> = {};
@@ -579,17 +966,37 @@ export function buildDeviceBackupPayload(
     }
   }
 
+  const cleanAccount =
+    account && (account.userId || account.displayName || account.identifier)
+      ? {
+          ...(account.userId ? { userId: account.userId } : {}),
+          ...(account.displayName ? { displayName: account.displayName } : {}),
+          ...(account.identifier ? { identifier: account.identifier } : {}),
+        }
+      : undefined;
+
   return {
     app: 'MintonMatchMaker',
     version: 1,
     exportedAt: new Date().toISOString(),
+    ...(cleanAccount ? { account: cleanAccount } : {}),
     data: dataMap,
   };
 }
 
-export function getDefaultBackupFileName(date: Date = new Date()): string {
+export function getDefaultBackupFileName(
+  date: Date = new Date(),
+  accountLabel?: string
+): string {
   const dateStr = formatLocalDateString(date);
-  return `민턴매치메이커_기기내부데이터_${dateStr}.json`;
+  const safeLabel =
+    typeof accountLabel === 'string'
+      ? accountLabel.trim().replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 24)
+      : '';
+  if (safeLabel) {
+    return `MintonMatchMaker_${safeLabel}_${dateStr}.json`;
+  }
+  return `MintonMatchMaker_기기내부데이터_${dateStr}.json`;
 }
 
 function normalizeJsonFileName(customFileName?: string): string {
@@ -600,14 +1007,30 @@ function normalizeJsonFileName(customFileName?: string): string {
   return cleaned.toLowerCase().endsWith('.json') ? cleaned : `${cleaned}.json`;
 }
 
+export function isInstalledNativeAppWrapper(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as Record<string, unknown>;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const referrer = typeof document !== 'undefined' ? document.referrer || '' : '';
+  const hasNativeBridge = Boolean(
+    w.AndroidBridge ||
+      w.median ||
+      w.gonative ||
+      w.Capacitor ||
+      w.cordova ||
+      w.ReactNativeWebView
+  );
+  const hasAppUaMarker = /MinTurnApp|MintonMatchMakerApp|median|gonative/i.test(ua);
+  const isAndroidTwaReferrer = referrer.startsWith('android-app://');
+  return hasNativeBridge || hasAppUaMarker || isAndroidTwaReferrer;
+}
+
 export function isMedianOrAndroidWebView(): boolean {
   if (typeof window === 'undefined') return false;
-  const w = window as any;
+  if (isInstalledNativeAppWrapper()) return true;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  return Boolean(
-    w.median ||
-      w.gonative ||
-      /median|gonative|;\s*wv\b|Version\/\d+\.\d+\s+Chrome\//i.test(ua)
+  return /;\s*wv\b|Version\/\d+\.\d+\s+Chrome\/|WebView|KAKAOTALK|NAVER|Instagram|FBAN|FBAV|Line\//i.test(
+    ua
   );
 }
 
@@ -842,7 +1265,7 @@ export async function deleteAppBackupSlot(
  * - APK 내부 FileDownloader가 .json 파일에 대해 ACTION_VIEW('이 파일을 열 수 있는 앱을 찾을 수 없습니다.')를 띄우는 현상을 원천 방지하고,
  *   정상 작동하는 휴대폰 브라우저 저장창을 직접 실행합니다.
  */
-function openUrlInExternalSystemBrowser(targetHttpsUrl: string): boolean {
+export function openUrlInExternalSystemBrowser(targetHttpsUrl: string): boolean {
   if (typeof window === 'undefined') return false;
   const w = window as any;
 
@@ -867,7 +1290,7 @@ function openUrlInExternalSystemBrowser(targetHttpsUrl: string): boolean {
       const parsedUrl = new URL(targetHttpsUrl);
       const scheme = parsedUrl.protocol.replace(':', '');
       const hostAndPath = `${parsedUrl.host}${parsedUrl.pathname}${parsedUrl.search}`;
-      const intentUrl = `intent://${hostAndPath}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end`;
+      const intentUrl = `intent://${hostAndPath}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;S.browser_fallback_url=${encodeURIComponent(targetHttpsUrl)};end`;
       const a = document.createElement('a');
       a.href = intentUrl;
       a.style.display = 'none';
@@ -880,6 +1303,23 @@ function openUrlInExternalSystemBrowser(targetHttpsUrl: string): boolean {
     // fallback below
   }
 
+  // 3) 새 탭/외부 창 폴백
+  try {
+    if (typeof document !== 'undefined') {
+      const a = document.createElement('a');
+      a.href = targetHttpsUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+
   return false;
 }
 
@@ -888,11 +1328,14 @@ function openUrlInExternalSystemBrowser(targetHttpsUrl: string): boolean {
  */
 export async function exportDataToDeviceFile(
   customFileName?: string,
-  overrides?: Partial<Record<string, unknown>>
+  overrides?: Partial<Record<string, unknown>>,
+  account?: BackupAccountMetadata
 ): Promise<boolean> {
-  const payload = buildDeviceBackupPayload(overrides);
+  const payload = buildDeviceBackupPayload(overrides, account);
   const jsonString = JSON.stringify(payload, null, 2);
-  const fileName = normalizeJsonFileName(customFileName);
+  const fileName = normalizeJsonFileName(
+    customFileName || getDefaultBackupFileName(new Date(), account?.displayName)
+  );
 
   // 항상 앱 내부 백업 보관함(로컬+서버)에 먼저 저장하여 어떠한 경우에도 데이터가 안전하게 보존되도록 보장
   const prepared = await prepareServerBackupUrls(fileName, jsonString);
@@ -992,6 +1435,124 @@ export async function exportDataToDeviceFile(
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * 임의 JSON 파일(예: 회원관리 DB 개별 회원 JSON 백업)을 PC·모바일·Android APK(Median/WebView) 환경에 맞게 안전 저장합니다.
+ * - Android APK(WebView)에서는 blob: 다운로드가 실패하므로 서버 임시 저장(/api/backup-prepare) 후
+ *   외부 브라우저 저장 페이지 또는 네이티브 downloadFile(open: false) / 공유 시트로 안전하게 전달합니다.
+ */
+export async function exportJsonPayloadToDevice(
+  rawFileName: string,
+  jsonString: string
+): Promise<{ ok: boolean; method: 'picker' | 'apk-browser' | 'apk-native' | 'share' | 'blob' | 'failed' }> {
+  const fileName = normalizeJsonFileName(rawFileName);
+  const w = typeof window !== 'undefined' ? (window as any) : undefined;
+  const inMedianOrWebView = isMedianOrAndroidWebView();
+  const isTopLevelWindow = (() => {
+    try {
+      return typeof window !== 'undefined' && window.self === window.top;
+    } catch {
+      return false;
+    }
+  })();
+
+  // 1) PC/데스크톱 최상위 브라우저: File System Access API
+  if (
+    !inMedianOrWebView &&
+    isTopLevelWindow &&
+    w &&
+    typeof w.showSaveFilePicker === 'function'
+  ) {
+    try {
+      const handle = await w.showSaveFilePicker({
+        suggestedName: fileName,
+        types: [
+          {
+            description: 'JSON 파일 (.json)',
+            accept: { 'application/json': ['.json'] },
+          },
+        ],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(jsonString);
+      await writable.close();
+      return { ok: true, method: 'picker' };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { ok: false, method: 'failed' };
+      }
+    }
+  }
+
+  // 2) Android APK (Median.co / GoNative) 또는 Android WebView 환경
+  if (inMedianOrWebView) {
+    const prepared = await prepareServerBackupUrls(fileName, jsonString);
+    if (prepared?.browserSaveUrl && openUrlInExternalSystemBrowser(prepared.browserSaveUrl)) {
+      return { ok: true, method: 'apk-browser' };
+    }
+    if (prepared?.downloadUrl) {
+      try {
+        if (w?.median?.share?.downloadFile) {
+          w.median.share.downloadFile({
+            url: prepared.downloadUrl,
+            filename: fileName,
+            open: false,
+          });
+          return { ok: true, method: 'apk-native' };
+        }
+        if (w?.gonative?.share?.downloadFile) {
+          w.gonative.share.downloadFile({
+            url: prepared.downloadUrl,
+            filename: fileName,
+            open: false,
+          });
+          return { ok: true, method: 'apk-native' };
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    // Web Share API fallback (.txt/.json) for WebView without Median bridge
+    try {
+      const nav = typeof navigator !== 'undefined' ? (navigator as any) : undefined;
+      if (nav && typeof nav.share === 'function') {
+        const candidates = createShareableBackupFileCandidates(jsonString, fileName);
+        for (const file of candidates) {
+          try {
+            if (!nav.canShare || nav.canShare({ files: [file] })) {
+              await nav.share({ files: [file], title: fileName });
+              return { ok: true, method: 'share' };
+            }
+          } catch (shareErr: any) {
+            if (shareErr?.name === 'AbortError') return { ok: false, method: 'failed' };
+          }
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  // 3) 일반 브라우저 Blob 다운로드
+  try {
+    if (typeof document === 'undefined' || typeof Blob === 'undefined') {
+      return { ok: false, method: 'failed' };
+    }
+    const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return { ok: true, method: 'blob' };
+  } catch {
+    return { ok: false, method: 'failed' };
   }
 }
 
@@ -1110,7 +1671,7 @@ export async function shareDataFileOnDevice(
       await navigator.share({
         title: fileName,
         text: directFileUrl
-          ? `[민턴 매치메이커 백업 파일] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)\n${directFileUrl}`
+          ? `[MintonMatchMaker 백업 파일] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)\n${directFileUrl}`
           : jsonString,
       });
       return { success: true, method: 'web-share-sheet' };
@@ -1126,14 +1687,14 @@ export async function shareDataFileOnDevice(
     if (typeof w?.median?.share?.sharePage === 'function') {
       w.median.share.sharePage({
         url: directFileUrl || w.location?.href || '',
-        text: `[민턴 매치메이커 백업] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)`,
+        text: `[MintonMatchMaker 백업] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)`,
       });
       return { success: true, method: 'median-share-sheet' };
     }
     if (typeof w?.gonative?.share?.sharePage === 'function') {
       w.gonative.share.sharePage({
         url: directFileUrl || w.location?.href || '',
-        text: `[민턴 매치메이커 백업] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)`,
+        text: `[MintonMatchMaker 백업] ${fileName} (회원 ${slot.memberCount}명 · 참가자 ${slot.playerCount}명)`,
       });
       return { success: true, method: 'gonative-share-sheet' };
     }
@@ -1146,7 +1707,7 @@ export async function shareDataFileOnDevice(
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
     if (/Android/i.test(ua) && typeof document !== 'undefined') {
       const shareBody = directFileUrl
-        ? `[민턴 매치메이커 백업] ${fileName}\n${directFileUrl}`
+        ? `[MintonMatchMaker 백업] ${fileName}\n${directFileUrl}`
         : jsonString;
       const intentUri = `intent:#Intent;action=android.intent.action.SEND;type=text/plain;S.android.intent.extra.SUBJECT=${encodeURIComponent(
         fileName
@@ -1204,14 +1765,23 @@ export async function copyBackupJsonToClipboard(
   }
 }
 
-/**
- * 기기 내부 저장소 파일(.json)에서 데이터 불러오기 및 전체 메뉴 즉시 반영
- */
-export function parseAndRestoreDeviceBackupJson(jsonText: string): {
+export interface RestoreDeviceBackupResult {
   success: boolean;
   message: string;
   restoredKeys: Record<string, string>;
-} {
+  summary?: {
+    memberCount: number;
+    playerCount: number;
+    courtCount: number;
+    historyCount: number;
+    workoutDayCount: number;
+  };
+}
+
+/**
+ * 기기 내부 저장소 파일(.json)에서 데이터 불러오기 및 전체 메뉴 즉시 반영
+ */
+export function parseAndRestoreDeviceBackupJson(jsonText: string): RestoreDeviceBackupResult {
   try {
     const cleanText = typeof jsonText === 'string' ? jsonText.replace(/^\uFEFF/, '').trim() : '';
     if (!cleanText) {
@@ -1234,6 +1804,15 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): {
     const restoredKeys: Record<string, string> = {};
 
     const restoreFromMap = (sourceObj: Record<string, unknown>, isFullBackup: boolean) => {
+      const hasAnySessionKeyInSource =
+        DEVICE_STORAGE_KEYS.PLAYERS in sourceObj ||
+        DEVICE_STORAGE_KEYS.COURTS in sourceObj ||
+        DEVICE_STORAGE_KEYS.MATCHES in sourceObj ||
+        DEVICE_STORAGE_KEYS.QUEUED in sourceObj ||
+        DEVICE_STORAGE_KEYS.HISTORY in sourceObj ||
+        DEVICE_STORAGE_KEYS.WORKOUT_RECORDS in sourceObj;
+      const shouldResetOmittedSessionKeys = isFullBackup && hasAnySessionKeyInSource;
+
       for (const targetKey of Object.values(DEVICE_STORAGE_KEYS)) {
         let matchedVal: unknown = undefined;
         let hasKeyInSource = false;
@@ -1258,7 +1837,7 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): {
           if (
             matchedVal === null ||
             matchedVal === '' ||
-            (isFullBackup && !hasKeyInSource)
+            (shouldResetOmittedSessionKeys && !hasKeyInSource)
           ) {
             removeDeviceStorageItem(targetKey);
             restoredKeys[targetKey] = '';
@@ -1294,11 +1873,19 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): {
               : JSON.stringify(matchedVal);
           setDeviceStorageItem(targetKey, val);
           restoredKeys[targetKey] = val;
+        } else if (shouldResetOmittedSessionKeys && !hasKeyInSource) {
+          if (EMPTY_ARRAY_STORAGE_KEYS.has(targetKey)) {
+            setDeviceStorageItem(targetKey, '[]');
+            restoredKeys[targetKey] = '[]';
+          } else if (EMPTY_OBJECT_STORAGE_KEYS.has(targetKey)) {
+            setDeviceStorageItem(targetKey, '{}');
+            restoredKeys[targetKey] = '{}';
+          }
         }
       }
     };
 
-    // 형태 1: 전체 백업 포맷 ({ app: 'MintonMatchMaker', data: { ... } })
+    // 형태 1: 전체 백업 포맷 ({ app: 'MinTurn' | 'MintonMatchMaker', data: { ... } })
     if (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
       restoreFromMap(parsed.data as Record<string, unknown>, true);
     }
@@ -1336,7 +1923,7 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): {
     if (Object.keys(restoredKeys).length === 0) {
       return {
         success: false,
-        message: '복원할 수 있는 민턴매치메이커 데이터가 파일에 포함되어 있지 않습니다.',
+        message: '복원할 수 있는 MintonMatchMaker 데이터가 파일에 포함되어 있지 않습니다.',
         restoredKeys: {},
       };
     }
@@ -1377,10 +1964,40 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): {
       }
     });
 
+    const countJsonArray = (key: string): number => {
+      try {
+        const raw = getDeviceStorageItem(key);
+        if (!raw) return 0;
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) ? arr.length : 0;
+      } catch {
+        return 0;
+      }
+    };
+    const countJsonObjectKeys = (key: string): number => {
+      try {
+        const raw = getDeviceStorageItem(key);
+        if (!raw) return 0;
+        const obj = JSON.parse(raw);
+        return obj && typeof obj === 'object' && !Array.isArray(obj)
+          ? Object.keys(obj).length
+          : 0;
+      } catch {
+        return 0;
+      }
+    };
+
     return {
       success: true,
       message: '기기 내부 저장소 파일에서 데이터를 성공적으로 불러왔습니다.',
       restoredKeys,
+      summary: {
+        memberCount: countJsonArray(DEVICE_STORAGE_KEYS.MASTER_MEMBERS),
+        playerCount: countJsonArray(DEVICE_STORAGE_KEYS.PLAYERS),
+        courtCount: countJsonArray(DEVICE_STORAGE_KEYS.COURTS),
+        historyCount: countJsonArray(DEVICE_STORAGE_KEYS.HISTORY),
+        workoutDayCount: countJsonObjectKeys(DEVICE_STORAGE_KEYS.WORKOUT_RECORDS),
+      },
     };
   } catch {
     return {

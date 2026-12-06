@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { soundEffects } from '../utils/audio';
 import { PartnerDot } from './PartnerDot';
+import { PlayerRadialStatusMenu } from './PlayerRadialStatusMenu';
 import {
   computeEffectiveAssignedMap,
   isLateRegisteredPlayer,
@@ -21,6 +22,12 @@ import {
   getPlayerWaitingMinutes,
   isSpecialMatchTurnReady,
 } from '../utils/matchmaker';
+import {
+  WaitingPauseInterval,
+  getWaitingPauseIntervals,
+  subscribeWaitingClock,
+} from '../utils/waitingClock';
+import { useBackHandler } from '../utils/backHandler';
 
 interface RestingBenchProps {
   restingPlayers: Player[];
@@ -37,9 +44,13 @@ interface RestingBenchProps {
   completedMatches?: CourtMatch[];
   options?: MatchOptions;
   onSetPlayerSpecialStatus?: (playerId: string, status: 'resting' | 'lesson' | 'last_match' | 'exited' | null) => void;
+  frozenWaitingNow?: number | null;
+  playerMatchStatsMap?: Map<string, { activeCount: number; queuedCount: number }>;
+  isLoggedIn?: boolean;
+  onRequireLoginAlert?: () => void;
 }
 
-export const RestingBench: React.FC<RestingBenchProps> = ({
+export const RestingBench: React.FC<RestingBenchProps> = React.memo(({
   restingPlayers,
   allPlayers,
   selectedBenchPlayerIds,
@@ -53,21 +64,56 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
   completedMatches = [],
   options,
   onSetPlayerSpecialStatus,
+  frozenWaitingNow = null,
+  playerMatchStatsMap,
+  isLoggedIn = false,
+  onRequireLoginAlert,
 }) => {
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  const [pauseIntervals, setPauseIntervals] = useState<WaitingPauseInterval[]>(() =>
+    getWaitingPauseIntervals()
+  );
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    const syncClock = () => {
       setNow(Date.now());
-    }, 10000);
-    return () => clearInterval(timer);
+      setPauseIntervals(getWaitingPauseIntervals());
+    };
+    const timer = setInterval(syncClock, 10000);
+    const unsubscribe = subscribeWaitingClock(syncClock);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState !== 'hidden') {
+        syncClock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('pageshow', handleVisibilityOrFocus);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('pageshow', handleVisibilityOrFocus);
+    };
   }, []);
+
+  const effectiveWaitingNow = frozenWaitingNow ?? now;
+  const effectivePauseIntervals = frozenWaitingNow !== null ? [] : pauseIntervals;
   // Radial / Fan-shaped Menu State
   const [radialMenuPlayer, setRadialMenuPlayer] = useState<Player | null>(null);
   const [radialMenuPos, setRadialMenuPos] = useState<{ x: number; y: number } | null>(null);
 
   // Status Cancel Confirmation Modal State
   const [statusConfirmPlayer, setStatusConfirmPlayer] = useState<Player | null>(null);
+
+  useBackHandler(() => {
+    if (statusConfirmPlayer !== null) {
+      setStatusConfirmPlayer(null);
+      return true;
+    }
+    return false;
+  }, statusConfirmPlayer !== null);
 
   // Toast message for swap restrictions
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -85,6 +131,13 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
   const isLongPressTriggeredRef = useRef<boolean>(false);
   const pointerStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const suppressClickAfterBenchCancelRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    };
+  }, []);
 
   // 대기/휴식자 명단에서 선수 1명 이상 선택(터치) 시 외부 영역 클릭(터치)으로 선택 취소 처리
   useEffect(() => {
@@ -222,7 +275,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
       const aEff = a.tier === 'S' ? aAssigned * 0.65 : aAssigned;
       const bEff = b.tier === 'S' ? bAssigned * 0.65 : bAssigned;
 
-      if ((aIsLate || bIsLate) && Math.abs(aEff - bEff) >= 0.5) {
+      if (Math.abs(aEff - bEff) >= 0.35) {
         return aEff - bEff;
       }
 
@@ -260,9 +313,9 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
       }
     }
 
-    // 4명씩 다음 코트 순번에 매핑 (대기열 다음 경기부터 순차적)
+    // 4명씩 다음 코트 순번에 매핑 (투입 가능한 대기열 다음 경기부터 순차적)
     clusteredUnqueued.forEach((p, idx) => {
-      const matchOffset = queuedMatches.length + Math.floor(idx / 4) + 1;
+      const matchOffset = deployableQueuedMatches.length + Math.floor(idx / 4) + 1;
       map.set(p.id, { offset: matchOffset, isQueued: false });
     });
 
@@ -367,6 +420,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
     const isSelected = selectedBenchPlayerIds.includes(player.id);
     if (!isSelected && selectedBenchPlayerIds.length >= 4) {
       soundEffects.playScorePoint();
+      showToast('코트/대기열 배정은 최대 4명까지 선택할 수 있습니다.');
       return;
     }
     onToggleSelectBenchPlayer(player.id);
@@ -374,8 +428,8 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
   if (restingPlayers.length === 0) {
     return (
-      <div className="p-4 rounded-xl border border-slate-800 bg-slate-900/40 text-center">
-        <div className="text-xs text-slate-400">
+      <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/40 dark:bg-slate-900/40 text-center">
+        <div className="text-xs text-slate-500 dark:text-slate-400">
           {!allPlayers || allPlayers.length === 0
             ? '참가자 명단 메뉴에서 선수를 등록해주세요.'
             : '모든 참가자가 현재 코트에서 경기 중입니다.'}
@@ -391,37 +445,37 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
     .join(', ');
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3 relative">
+    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/60 p-4 space-y-3 relative">
       {toastMessage && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950/95 border border-indigo-400/60 text-indigo-200 text-xs font-bold shadow-2xl flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2 duration-150">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-100/95 dark:bg-slate-950/95 border border-indigo-400/60 text-indigo-800 dark:text-indigo-200 text-xs font-bold shadow-2xl flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2 duration-150">
           {toastMessage.includes('레슨') ? (
-            <GraduationCap className="w-4 h-4 text-indigo-400 shrink-0" />
+            <GraduationCap className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
           ) : (
-            <Coffee className="w-4 h-4 text-amber-400 shrink-0" />
+            <Coffee className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
           )}
           <span>{toastMessage}</span>
         </div>
       )}
       {/* Header Bar */}
-      <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+      <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
+          <div className="w-7 h-7 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-600 dark:text-amber-400">
             <Coffee className="w-3.5 h-3.5" />
           </div>
           <div>
-            <div className="text-sm font-bold text-white flex items-center gap-2">
+            <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <span>대기 / 휴식자 명단</span>
-              <span className="text-xs font-mono tabular-nums text-amber-400 font-semibold px-1.5 py-0.2 rounded bg-amber-400/10">
+              <span className="text-xs font-mono tabular-nums text-amber-600 dark:text-amber-400 font-semibold px-1.5 py-0.2 rounded bg-amber-400/10">
                 {restingPlayers.length}명
               </span>
               {selectedCount > 0 && (
-                <span className="text-xs font-mono tabular-nums text-emerald-400 font-bold px-1.5 py-0.2 rounded bg-emerald-400/15 border border-emerald-400/30">
+                <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-bold px-1.5 py-0.2 rounded bg-emerald-400/15 border border-emerald-400/30">
                   선택 {selectedCount}/4명
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-400">
-              선수를 <strong className="text-emerald-400 font-semibold underline decoration-dotted">길게 누르면(터치)</strong> 휴식/레슨/마지막판/퇴장 선택
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              선수를 <strong className="text-emerald-600 dark:text-emerald-400 font-semibold underline decoration-dotted">길게 누르면(터치)</strong> 휴식/레슨/마지막판/퇴장 선택
             </div>
           </div>
         </div>
@@ -429,21 +483,21 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
       {/* Dynamic Action Banner based on selection */}
       {selectedCourtPlayerName ? (
-        <div className="p-3 rounded-xl bg-amber-500/20 border border-amber-400/60 text-white flex items-center justify-between animate-pulse">
+        <div className="p-3 rounded-xl bg-amber-500/20 border border-amber-400/60 text-slate-900 dark:text-white flex items-center justify-between animate-pulse">
           <div className="flex items-center gap-2 text-xs">
-            <ArrowLeftRight className="w-4 h-4 text-amber-400 shrink-0" />
+            <ArrowLeftRight className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
-              선수 교체 대기 중: 코트 <strong className="text-amber-300 font-bold underline">{selectedCourtPlayerName}</strong> ↔ 맞바꿀 대기 선수를 클릭하세요.
+              선수 교체 대기 중: 코트 <strong className="text-amber-700 dark:text-amber-300 font-bold underline">{selectedCourtPlayerName}</strong> ↔ 맞바꿀 대기 선수를 클릭하세요.
             </span>
           </div>
         </div>
       ) : selectedCount === 1 ? (
-        <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 flex flex-col gap-2.5">
+        <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 flex flex-col gap-2.5">
           <div className="flex items-center gap-2 text-xs">
-            <ArrowLeftRight className="w-4 h-4 text-amber-400 shrink-0" />
+            <ArrowLeftRight className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
-              선택됨: <strong className="text-white font-bold">{selectedNames}</strong> (1명)
-              <span className="text-slate-300 ml-1.5">➔  1:1 맞교체 또는 바로 배정</span>
+              선택됨: <strong className="text-slate-900 dark:text-white font-bold">{selectedNames}</strong> (1명)
+              <span className="text-slate-700 dark:text-slate-300 ml-1.5">➔  1:1 맞교체 또는 바로 배정</span>
             </span>
           </div>
           <div className="w-full flex items-center gap-2">
@@ -476,11 +530,11 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
           </div>
         </div>
       ) : selectedCount > 1 ? (
-        <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 flex flex-col gap-2.5">
+        <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-200 flex flex-col gap-2.5">
           <div className="flex items-center gap-2 text-xs">
-            <Users className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>
-              대기 선수: <strong className="text-white font-bold">{selectedCount}/4명</strong> ({selectedNames})
+              대기 선수: <strong className="text-slate-900 dark:text-white font-bold">{selectedCount}/4명</strong> ({selectedNames})
             </span>
           </div>
           <div className="w-full flex items-center gap-2">
@@ -524,21 +578,26 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
           const isLastMatchDone = isPlayerLastMatchCompleted(player);
           const isLastMatchActive = player.specialStatus === 'last_match' && !isLastMatchDone;
 
-          const activeCount = activeMatches.filter(
-            (m) =>
-              m.teamA.player1Id === player.id ||
-              m.teamA.player2Id === player.id ||
-              m.teamB.player1Id === player.id ||
-              m.teamB.player2Id === player.id
-          ).length;
+          const precomputedStats = playerMatchStatsMap?.get(player.id);
+          const activeCount = precomputedStats
+            ? precomputedStats.activeCount
+            : activeMatches.filter(
+                (m) =>
+                  m.teamA.player1Id === player.id ||
+                  m.teamA.player2Id === player.id ||
+                  m.teamB.player1Id === player.id ||
+                  m.teamB.player2Id === player.id
+              ).length;
 
-          const queuedCount = queuedMatches.filter(
-            (m) =>
-              m.teamA.player1Id === player.id ||
-              m.teamA.player2Id === player.id ||
-              m.teamB.player1Id === player.id ||
-              m.teamB.player2Id === player.id
-          ).length;
+          const queuedCount = precomputedStats
+            ? precomputedStats.queuedCount
+            : queuedMatches.filter(
+                (m) =>
+                  m.teamA.player1Id === player.id ||
+                  m.teamA.player2Id === player.id ||
+                  m.teamB.player1Id === player.id ||
+                  m.teamB.player2Id === player.id
+              ).length;
 
           const assignedCount = player.gamesPlayed + activeCount + queuedCount;
           const progressCount = player.gamesPlayed;
@@ -564,14 +623,14 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                 isSelected
                   ? 'bg-amber-500/20 border-amber-400 ring-2 ring-amber-400/50 shadow-md'
                   : isResting
-                  ? 'bg-amber-950/70 border-2 border-amber-500/80 shadow-md shadow-amber-500/20 ring-1 ring-amber-400/40'
+                  ? 'bg-amber-100/80 dark:bg-amber-950/70 border-2 border-amber-500/80 shadow-md shadow-amber-500/15 dark:shadow-amber-500/20 ring-1 ring-amber-400/40'
                   : isLesson
-                  ? 'bg-indigo-950/70 border-2 border-indigo-500/80 shadow-md shadow-indigo-500/20 ring-1 ring-indigo-400/40'
+                  ? 'bg-indigo-100/80 dark:bg-indigo-950/70 border-2 border-indigo-500/80 shadow-md shadow-indigo-500/15 dark:shadow-indigo-500/20 ring-1 ring-indigo-400/40'
                   : isLastMatchDone
-                  ? 'bg-slate-900/80 border-2 border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
+                  ? 'bg-white/80 dark:bg-slate-900/80 border-2 border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
                   : isLastMatchActive
-                  ? 'bg-rose-950/70 border-2 border-rose-500/80 shadow-md shadow-rose-500/20 ring-1 ring-rose-400/40'
-                  : 'bg-slate-950/60 hover:bg-slate-800/80 border-slate-800 hover:border-slate-700'
+                  ? 'bg-rose-100/80 dark:bg-rose-950/70 border-2 border-rose-500/80 shadow-md shadow-rose-500/15 dark:shadow-rose-500/20 ring-1 ring-rose-400/40'
+                  : 'bg-slate-100/60 dark:bg-slate-950/60 hover:bg-slate-200/80 dark:hover:bg-slate-800/80 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
               }`}
             >
               {/* Top Row: Name & Tier */}
@@ -580,10 +639,10 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                   <span
                     className={`text-xs font-bold truncate ${
                       isLastMatchDone
-                        ? 'text-slate-400'
+                        ? 'text-slate-500 dark:text-slate-400'
                         : player.gender === 'M'
-                        ? 'text-blue-400'
-                        : 'text-pink-400'
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-pink-600 dark:text-pink-400'
                     }`}
                   >
                     {player.name}
@@ -592,41 +651,41 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                   {isResting && (
                     <span
                       title="휴식중 (클릭 시 해제)"
-                      className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 border border-amber-400/60 text-amber-300 animate-pulse shrink-0"
+                      className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 border border-amber-400/60 text-amber-700 dark:text-amber-300 animate-pulse shrink-0"
                     >
-                      <Coffee className="w-2.5 h-2.5 text-amber-300" />
+                      <Coffee className="w-2.5 h-2.5 text-amber-700 dark:text-amber-300" />
                     </span>
                   )}
                   {isLesson && (
                     <span
                       title="레슨중 (클릭 시 해제)"
-                      className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 border border-indigo-400/60 text-indigo-300 animate-pulse shrink-0"
+                      className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 border border-indigo-400/60 text-indigo-700 dark:text-indigo-300 animate-pulse shrink-0"
                     >
-                      <GraduationCap className="w-2.5 h-2.5 text-indigo-300" />
+                      <GraduationCap className="w-2.5 h-2.5 text-indigo-700 dark:text-indigo-300" />
                     </span>
                   )}
                   {isLastMatchActive && (
                     <span
                       title="마지막판! (클릭 시 해제)"
-                      className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-rose-300 animate-pulse shrink-0"
+                      className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-rose-700 dark:text-rose-300 animate-pulse shrink-0"
                     >
-                      <Flag className="w-2.5 h-2.5 text-rose-300" />
+                      <Flag className="w-2.5 h-2.5 text-rose-700 dark:text-rose-300" />
                     </span>
                   )}
                   {isLastMatchDone && (
                     <span
                       title="퇴장(마지막판 완료) - 클릭 시 해제"
-                      className="inline-flex items-center justify-center p-0.5 rounded bg-slate-800/90 border border-slate-400/70 text-slate-200 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
+                      className="inline-flex items-center justify-center p-0.5 rounded bg-slate-100/90 dark:bg-slate-800/90 border border-slate-400/70 text-slate-800 dark:text-slate-200 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
                     >
-                      <DoorOpen className="w-2.5 h-2.5 text-slate-200" />
+                      <DoorOpen className="w-2.5 h-2.5 text-slate-800 dark:text-slate-200" />
                     </span>
                   )}
                   {courtOffsetInfo && !isResting && !isLesson && !isLastMatchActive && !isLastMatchDone && (
                     <span
                       className={`text-[9px] font-mono font-semibold transition-all tabular-nums shrink-0 ${
                         courtOffsetInfo.isQueued
-                          ? 'text-amber-300'
-                          : 'text-slate-300'
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-slate-700 dark:text-slate-300'
                       }`}
                       title={
                         courtOffsetInfo.isQueued
@@ -647,24 +706,29 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
               </div>
 
               {/* Bottom Row: Stats & Waiting Time (N분 in red, text only) */}
-              <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-300 font-mono tabular-nums">
-                <span className="font-medium text-slate-300">
+              <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                <span className="font-medium text-slate-700 dark:text-slate-300">
                   배정 {assignedCount} / 진행 {progressCount}
                 </span>
                 {activeCount === 0 && (
                   <span className="text-rose-500 font-bold font-mono tabular-nums">
-                    {getPlayerWaitingMinutes(player, completedMatches, now)}분
+                    {getPlayerWaitingMinutes(
+                      player,
+                      completedMatches,
+                      effectiveWaitingNow,
+                      effectivePauseIntervals
+                    )}분
                   </span>
                 )}
               </div>
 
               {/* RESTING (휴식중) OVERLAY: '선수이름 휴식중' 문구가 은은하게 반짝임 */}
               {isResting && (
-                <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-amber-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(245,158,11,0.3)]">
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/25 border border-amber-400/80 text-amber-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(251,191,36,0.65)] max-w-full">
-                    <Coffee className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                    <span className="text-white font-black drop-shadow truncate">{player.name}</span>
-                    <span className="text-amber-300 font-extrabold shrink-0">휴식중</span>
+                <div className="absolute inset-0 bg-slate-100/92 dark:bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-amber-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(245,158,11,0.3)]">
+                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/25 border border-amber-400/80 text-amber-700 dark:text-amber-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(251,191,36,0.65)] max-w-full">
+                    <Coffee className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 shrink-0" />
+                    <span className="text-slate-900 dark:text-white font-black drop-shadow truncate">{player.name}</span>
+                    <span className="text-amber-700 dark:text-amber-300 font-extrabold shrink-0">휴식중</span>
                   </div>
                   <div className="text-[10px] text-amber-200/70 font-medium">클릭 시 해제</div>
                 </div>
@@ -672,11 +736,11 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
               {/* LESSON (레슨중) OVERLAY: '선수이름 레슨중' 문구가 은은하게 반짝임 */}
               {isLesson && (
-                <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-indigo-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(99,102,241,0.3)]">
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/25 border border-indigo-400/80 text-indigo-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(129,140,248,0.65)] max-w-full">
-                    <GraduationCap className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
-                    <span className="text-white font-black drop-shadow truncate">{player.name}</span>
-                    <span className="text-indigo-300 font-extrabold shrink-0">레슨중</span>
+                <div className="absolute inset-0 bg-slate-100/92 dark:bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-indigo-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(99,102,241,0.3)]">
+                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/25 border border-indigo-400/80 text-indigo-700 dark:text-indigo-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(129,140,248,0.65)] max-w-full">
+                    <GraduationCap className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-300 shrink-0" />
+                    <span className="text-slate-900 dark:text-white font-black drop-shadow truncate">{player.name}</span>
+                    <span className="text-indigo-700 dark:text-indigo-300 font-extrabold shrink-0">레슨중</span>
                   </div>
                   <div className="text-[10px] text-indigo-200/70 font-medium">클릭 시 해제</div>
                 </div>
@@ -684,11 +748,11 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
               {/* LAST MATCH ACTIVE (마지막판 배정 전/진행 전) OVERLAY: '선수이름 막판!' 문구가 은은하게 반짝임 */}
               {isLastMatchActive && (
-                <div className="absolute inset-0 bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-rose-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(244,63,94,0.3)]">
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-500/25 border border-rose-400/80 text-rose-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(244,63,94,0.65)] max-w-full">
-                    <Flag className="w-3.5 h-3.5 text-rose-300 shrink-0" />
-                    <span className="text-white font-black drop-shadow truncate">{player.name}</span>
-                    <span className="text-rose-300 font-extrabold shrink-0">막판!</span>
+                <div className="absolute inset-0 bg-slate-100/92 dark:bg-slate-950/92 backdrop-blur-[2px] rounded-lg border-2 border-rose-500/80 p-2 flex flex-col items-center justify-center gap-1.5 z-20 shadow-[0_0_15px_rgba(244,63,94,0.3)]">
+                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-500/25 border border-rose-400/80 text-rose-700 dark:text-rose-300 font-black text-xs sm:text-sm animate-pulse shadow-[0_0_14px_rgba(244,63,94,0.65)] max-w-full">
+                    <Flag className="w-3.5 h-3.5 text-rose-700 dark:text-rose-300 shrink-0" />
+                    <span className="text-slate-900 dark:text-white font-black drop-shadow truncate">{player.name}</span>
+                    <span className="text-rose-700 dark:text-rose-300 font-extrabold shrink-0">막판!</span>
                   </div>
                   <div className="text-[10px] text-rose-200/70 font-medium">클릭 시 해제</div>
                 </div>
@@ -696,14 +760,14 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
               {/* LAST MATCH COMPLETED (막판 코트 배정 및 완료 후) OVERLAY: 문이 열려있는 이미지 + '선수이름 퇴장!' 회색이 은은하게 빛나는 스타일 (취소선 없음) */}
               {isLastMatchDone && (
-                <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-[2px] rounded-lg border-2 border-slate-400/60 p-2 flex flex-col items-center justify-center gap-1.5 z-20 animate-subtle-gray-glow">
-                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800/95 border border-slate-400/70 text-slate-200 font-black text-xs sm:text-sm max-w-full shadow-[0_0_12px_rgba(148,163,184,0.45)]">
-                    <DoorOpen className="w-4 h-4 text-slate-200 shrink-0" />
-                    <span className="text-slate-200 font-extrabold truncate">
+                <div className="absolute inset-0 bg-slate-100/90 dark:bg-slate-950/90 backdrop-blur-[2px] rounded-lg border-2 border-slate-400/60 p-2 flex flex-col items-center justify-center gap-1.5 z-20 animate-subtle-gray-glow">
+                  <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100/95 dark:bg-slate-800/95 border border-slate-400/70 text-slate-800 dark:text-slate-200 font-black text-xs sm:text-sm max-w-full shadow-[0_0_12px_rgba(148,163,184,0.45)]">
+                    <DoorOpen className="w-4 h-4 text-slate-800 dark:text-slate-200 shrink-0" />
+                    <span className="text-slate-800 dark:text-slate-200 font-extrabold truncate">
                       {player.name} 퇴장!
                     </span>
                   </div>
-                  <div className="text-[10px] text-slate-400 font-medium">클릭 시 해제</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">클릭 시 해제</div>
                 </div>
               )}
             </div>
@@ -713,199 +777,18 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
       {/* FAN-SHAPED (부채꼴) RADIAL MENU MODAL */}
       {radialMenuPlayer && radialMenuPos && (
-        <div data-court-modal="true" className="fixed inset-0 z-50 flex items-center justify-center">
-          {/* Backdrop */}
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-[2px] transition-opacity animate-fadeIn cursor-pointer"
-            onClick={() => setRadialMenuPlayer(null)}
-          />
-
-          {/* Fan Arc Menu Container positioned relative to the clicked card */}
-          {(() => {
-            const menuHeight = 190;
-            const isNearTop = radialMenuPos.y < menuHeight + 20;
-            const topPos = isNearTop
-              ? Math.min(window.innerHeight - menuHeight - 10, radialMenuPos.y + 60)
-              : radialMenuPos.y - 10;
-            const transformStyle = isNearTop
-              ? 'translate(-50%, 0)'
-              : 'translate(-50%, -100%)';
-
-            return (
-              <div
-                className="fixed z-50 pointer-events-auto flex flex-col items-center select-none animate-in fade-in zoom-in-95 duration-150"
-                style={{
-                  left: Math.max(168, Math.min(window.innerWidth - 168, radialMenuPos.x)),
-                  top: topPos,
-                  transform: transformStyle,
-                }}
-              >
-                {/* 320x160 True Geometric Semicircle (부채꼴 반원) Container: 휴식 / 레슨 / 마지막판 / 퇴장 */}
-                <div className="relative w-[320px] h-[160px] flex items-center justify-center">
-                  {/* Clean SVG Semicircle Background */}
-                  <svg
-                    viewBox="0 0 320 160"
-                    className="absolute inset-0 w-[320px] h-[160px] pointer-events-none drop-shadow-[0_16px_36px_rgba(0,0,0,0.85)]"
-                  >
-                    <defs>
-                      <radialGradient id="fanSemicircleBg" cx="50%" cy="100%" r="100%">
-                        <stop offset="0%" stopColor="#1e293b" stopOpacity="0.98" />
-                        <stop offset="55%" stopColor="#0f172a" stopOpacity="0.98" />
-                        <stop offset="100%" stopColor="#020617" stopOpacity="0.99" />
-                      </radialGradient>
-                    </defs>
-
-                    {/* Semicircle Solid Sector: Center (160, 156), Radius 152 */}
-                    <path
-                      d="M 8 156 A 152 152 0 0 1 312 156 Z"
-                      fill="url(#fanSemicircleBg)"
-                      stroke="rgba(51, 65, 85, 0.7)"
-                      strokeWidth="1.5"
-                    />
-                  </svg>
-
-                  {/* 1. 휴식 (Break) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '52px', top: '94px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'resting');
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform -rotate-18 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-amber-400 via-amber-500 to-amber-600 border-2 border-amber-200 text-slate-950 flex items-center justify-center shadow-xl shadow-amber-500/40 group-hover/btn:ring-4 group-hover/btn:ring-amber-400/50 ${
-                          radialMenuPlayer.specialStatus === 'resting' ? 'ring-4 ring-amber-300 animate-pulse' : ''
-                        }`}
-                      >
-                        <Coffee className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-amber-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-amber-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'resting' ? '휴식 해제' : '휴식'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 2. 레슨 (Lesson) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '122px', top: '48px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'lesson');
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform -rotate-6 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-indigo-500 via-indigo-600 to-purple-600 border-2 border-indigo-200 text-white flex items-center justify-center shadow-xl shadow-indigo-500/40 group-hover/btn:ring-4 group-hover/btn:ring-indigo-400/50 ${
-                          radialMenuPlayer.specialStatus === 'lesson' ? 'ring-4 ring-indigo-300 animate-pulse' : ''
-                        }`}
-                      >
-                        <GraduationCap className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-indigo-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-indigo-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'lesson' ? '레슨 해제' : '레슨'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 3. 마지막판 (Last Match / 막판) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '198px', top: '48px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'last_match');
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform rotate-6 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-rose-500 via-rose-600 to-red-600 border-2 border-rose-200 text-white flex items-center justify-center shadow-xl shadow-rose-500/50 group-hover/btn:ring-4 group-hover/btn:ring-rose-400/50 animate-pulse ${
-                          radialMenuPlayer.specialStatus === 'last_match' && !isPlayerLastMatchCompleted(radialMenuPlayer)
-                            ? 'ring-4 ring-rose-300'
-                            : ''
-                        }`}
-                      >
-                        <Flag className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-rose-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-rose-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'last_match' && !isPlayerLastMatchCompleted(radialMenuPlayer)
-                          ? '막판 해제'
-                          : '마지막판'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 4. 퇴장 (Exit / 퇴장!) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '268px', top: '94px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'exited');
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform rotate-18 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-slate-500 via-slate-600 to-slate-800 border-2 border-slate-300 text-slate-100 flex items-center justify-center shadow-[0_0_16px_rgba(148,163,184,0.55)] group-hover/btn:ring-4 group-hover/btn:ring-slate-300/50 ${
-                          isPlayerLastMatchCompleted(radialMenuPlayer) ? 'ring-4 ring-slate-200' : ''
-                        }`}
-                      >
-                        <DoorOpen className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-slate-200 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-slate-400/70 whitespace-nowrap shadow-[0_0_8px_rgba(148,163,184,0.35)]">
-                        {isPlayerLastMatchCompleted(radialMenuPlayer) ? '퇴장 해제' : '퇴장'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Base Anchor: Player Name Badge & Close Button */}
-                <div className="relative z-20 -mt-2 flex items-center gap-1.5">
-                  <div className="px-3.5 py-1 rounded-full bg-slate-900/95 border border-slate-700/80 text-xs font-bold text-slate-200 shadow-xl flex items-center gap-1.5 whitespace-nowrap">
-                    <span className={radialMenuPlayer.gender === 'M' ? 'text-blue-400 font-extrabold' : 'text-pink-400 font-extrabold'}>
-                      {radialMenuPlayer.name}
-                    </span>
-                    <span className="text-slate-400 text-[11px] font-normal">선수</span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setRadialMenuPlayer(null);
-                    }}
-                    className="w-7 h-7 rounded-full bg-slate-800/95 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center border border-slate-700 shadow-md cursor-pointer transition-transform hover:scale-110 active:scale-95"
-                    title="닫기"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-        </div>
+        <PlayerRadialStatusMenu
+          player={radialMenuPlayer}
+          position={radialMenuPos}
+          isLocked={!isLoggedIn}
+          onLockedAction={onRequireLoginAlert}
+          onSelectStatus={(status) => {
+            onSetPlayerSpecialStatus?.(radialMenuPlayer.id, status);
+            soundEffects.playWhistle();
+            setRadialMenuPlayer(null);
+          }}
+          onClose={() => setRadialMenuPlayer(null)}
+        />
       )}
 
       {/* STATUS CANCEL CONFIRMATION MODAL ("휴식을 끝내겠습니까?" / "레슨을 끝내겠습니까?" / "마지막판 설정을 해제하겠습니까?" / "퇴장 상태를 해제하겠습니까?") */}
@@ -930,17 +813,17 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
 
         return (
           <div data-court-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
-            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-800 p-5 shadow-2xl space-y-4">
+            <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
               <div className="flex items-center gap-3">
                 <div
                   className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                     statusConfirmPlayer.specialStatus === 'resting'
-                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                      ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/40'
                       : statusConfirmPlayer.specialStatus === 'lesson'
-                      ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/40'
+                      ? 'bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border border-indigo-500/40'
                       : isLastDone
-                      ? 'bg-slate-800 text-slate-300 border border-slate-500 shadow-[0_0_10px_rgba(148,163,184,0.35)]'
-                      : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-500 shadow-[0_0_10px_rgba(148,163,184,0.35)]'
+                      : 'bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/40'
                   }`}
                 >
                   {statusConfirmPlayer.specialStatus === 'resting' ? (
@@ -948,13 +831,13 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                   ) : statusConfirmPlayer.specialStatus === 'lesson' ? (
                     <GraduationCap className="w-5 h-5" />
                   ) : isLastDone ? (
-                    <DoorOpen className="w-5 h-5 text-slate-200" />
+                    <DoorOpen className="w-5 h-5 text-slate-800 dark:text-slate-200" />
                   ) : (
                     <Flag className="w-5 h-5" />
                   )}
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     {statusConfirmPlayer.specialStatus === 'resting'
                       ? '휴식 상태 해제'
                       : statusConfirmPlayer.specialStatus === 'lesson'
@@ -963,14 +846,14 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                       ? '퇴장 상태 해제'
                       : '마지막판 상태 해제'}
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
                     {statusConfirmPlayer.name} 선수 ({TIER_LABELS[statusConfirmPlayer.tier]?.short || statusConfirmPlayer.tier})
                   </p>
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-center">
-                <p className="text-sm font-black text-white">
+              <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center">
+                <p className="text-sm font-black text-slate-900 dark:text-white">
                   {statusConfirmPlayer.specialStatus === 'resting'
                     ? '휴식을 끝내겠습니까?'
                     : statusConfirmPlayer.specialStatus === 'lesson'
@@ -979,7 +862,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                     ? '퇴장 상태를 해제하겠습니까?'
                     : '마지막판 설정을 해제하겠습니까?'}
                 </p>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
                   {statusConfirmPlayer.specialStatus === 'lesson'
                     ? '확인 시 일반 대기 상태로 복귀하며, 오프셋 페널티나 연속 경기 제한 없이 다음 게임에 최우선 배정됩니다.'
                     : '확인 시 일반 대기 상태로 복귀하여 다음 코트 및 대기열 배정이 정상적으로 가능해집니다.'}
@@ -994,7 +877,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                     onToggleSelectBenchPlayer(statusConfirmPlayer.id);
                     setStatusConfirmPlayer(null);
                   }}
-                  className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 transition-colors cursor-pointer"
+                  className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer"
                 >
                   {selectedBenchPlayerIds.includes(statusConfirmPlayer.id)
                     ? '코트/대기열 배정 선택 해제하기'
@@ -1006,7 +889,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                 <button
                   type="button"
                   onClick={() => setStatusConfirmPlayer(null)}
-                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   취소
                 </button>
@@ -1021,7 +904,7 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
                     statusConfirmPlayer.specialStatus === 'resting'
                       ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-amber-500/25'
                       : statusConfirmPlayer.specialStatus === 'lesson'
-                      ? 'bg-indigo-400 hover:bg-indigo-300 text-white shadow-indigo-500/25'
+                      ? 'bg-indigo-500 hover:bg-indigo-400 text-white shadow-indigo-500/25'
                       : isLastDone
                       ? 'bg-slate-600 hover:bg-slate-500 text-white shadow-slate-700/25'
                       : 'bg-rose-500 hover:bg-rose-400 text-white shadow-rose-500/25'
@@ -1036,5 +919,6 @@ export const RestingBench: React.FC<RestingBenchProps> = ({
       })()}
     </div>
   );
-};
+});
 
+RestingBench.displayName = 'RestingBench';

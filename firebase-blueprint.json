@@ -1,0 +1,1124 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Non-PII club organizer account metadata and summary counts scoped by runtime environment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Full name of the club organizer (immutable by owner after signup)."
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30,
+          "description": "Unique member nickname (editable by verified owner with uniqueness verification)."
+        },
+        "introMessage": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional free-form member introduction (region, club, join reason, message)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"],
+          "description": "Account role; client cannot self-escalate to admin."
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Admin approval status for new accounts (pending until approved by admin; legacy records without this field are treated as approved)."
+        },
+        "approvalReviewedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when an administrator approved or rejected the account."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope separating preview and deployed app data."
+        },
+        "liveShareCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Active QR live scoreboard share code."
+        },
+        "hasCloudData": {
+          "type": "boolean",
+          "description": "Whether the user has synced workspace data."
+        },
+        "meetupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Current club or meetup title."
+        },
+        "masterMemberCount": {
+          "type": "number",
+          "description": "Cached count of registered master members."
+        },
+        "playerCount": {
+          "type": "number",
+          "description": "Cached count of active session players."
+        },
+        "courtCount": {
+          "type": "number",
+          "description": "Cached count of configured courts."
+        },
+        "workoutDateCount": {
+          "type": "number",
+          "description": "Cached count of recorded workout dates."
+        },
+        "completedMatchCount": {
+          "type": "number",
+          "description": "Cached count of completed matches."
+        },
+        "lastSyncedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds of last workspace sync."
+        },
+        "profileUpdatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds of last profile update."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "role",
+        "envScope",
+        "hasCloudData",
+        "meetupName",
+        "masterMemberCount",
+        "playerCount",
+        "courtCount",
+        "workoutDateCount",
+        "completedMatchCount",
+        "lastSyncedAt",
+        "profileUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "PII-isolated private profile document storing email and compressed profile image.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified account email address."
+        },
+        "profileImage": {
+          "type": "string",
+          "maxLength": 320000,
+          "description": "Optional compressed JPEG data URL or empty string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Active session state (courts, matches, players, options, UI flags) scoped by envScope.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope separating preview and production sessions."
+        },
+        "version": {
+          "type": "number",
+          "description": "Monotonically increasing sync version."
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Client tab identifier that performed the latest write."
+        },
+        "meetupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Current meetup title."
+        },
+        "viewingWorkoutDate": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Selected workout date key or empty string."
+        },
+        "options": {
+          "type": "object",
+          "description": "Native map of matchmaking options synced for authenticated members.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["random", "balanced", "skill_first"]
+            },
+            "genderPriority": {
+              "type": "string",
+              "enum": ["none", "same_gender_first", "mixed_first"]
+            },
+            "courtCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50
+            },
+            "avoidConsecutiveRests": {
+              "type": "boolean"
+            },
+            "avoidDuplicatePartners": {
+              "type": "boolean"
+            }
+          }
+        },
+        "fourAmState": {
+          "type": "object",
+          "description": "Native map of 4AM daily reset tracking state."
+        },
+        "uiFlags": {
+          "type": "object",
+          "description": "Native map of UI toggle preferences and device app-install runtime status."
+        },
+        "players": {
+          "type": "array",
+          "description": "Bounded list of current session players (max 300)."
+        },
+        "courts": {
+          "type": "array",
+          "description": "Bounded list of courts (max 50)."
+        },
+        "activeMatches": {
+          "type": "array",
+          "description": "Bounded list of active matches (max 50)."
+        },
+        "queuedMatches": {
+          "type": "array",
+          "description": "Bounded list of queued matches (max 100)."
+        },
+        "roundHistory": {
+          "type": "array",
+          "description": "Bounded list of completed rounds (max 200)."
+        },
+        "archivedPlayers": {
+          "type": "object",
+          "description": "Native map of archived player snapshots."
+        },
+        "todayLiveStash": {
+          "type": "object",
+          "description": "Native map of stashed live session when viewing historical date."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "envScope",
+        "version",
+        "clientId",
+        "meetupName",
+        "viewingWorkoutDate",
+        "options",
+        "fourAmState",
+        "uiFlags",
+        "players",
+        "courts",
+        "activeMatches",
+        "queuedMatches",
+        "roundHistory",
+        "archivedPlayers",
+        "todayLiveStash",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MasterMemberDoc": {
+      "title": "MasterMemberDoc",
+      "description": "Individual registered club master member stored in a scalable subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope."
+        },
+        "memberId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique member identifier."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Member display name."
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["M", "F"],
+          "description": "Member gender."
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["S", "A", "B", "C", "D", "E", "Beginner"],
+          "description": "Member skill tier."
+        },
+        "registeredAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when member was registered."
+        },
+        "excludedMemberIds": {
+          "type": "array",
+          "description": "Bounded list of master member IDs permanently excluded from matching on the same court (max 50)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "envScope",
+        "memberId",
+        "name",
+        "gender",
+        "tier",
+        "registeredAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkoutRecordDoc": {
+      "title": "WorkoutRecordDoc",
+      "description": "Per-date workout history record stored in a scalable subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope."
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Workout calendar date (YYYY-MM-DD)."
+        },
+        "meetupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Meetup name recorded for this date."
+        },
+        "record": {
+          "type": "object",
+          "description": "Native map storing players, roundHistory, courts, and summary for this date."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "envScope",
+        "dateKey",
+        "meetupName",
+        "record",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LiveBoardDoc": {
+      "title": "LiveBoardDoc",
+      "description": "Public read-only QR live scoreboard snapshot accessible by exact shareCode only.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Organizer Firebase Auth UID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope."
+        },
+        "shareCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unguessable QR live share token."
+        },
+        "hostDisplayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Public organizer display name."
+        },
+        "meetupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Meetup title shown on live scoreboard."
+        },
+        "viewingWorkoutDate": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Currently displayed workout date or empty string."
+        },
+        "courts": {
+          "type": "array",
+          "description": "Bounded list of courts (max 50)."
+        },
+        "activeMatches": {
+          "type": "array",
+          "description": "Bounded list of active matches (max 50)."
+        },
+        "queuedMatches": {
+          "type": "array",
+          "description": "Bounded list of queued matches (max 100)."
+        },
+        "players": {
+          "type": "array",
+          "description": "Bounded list of players (max 300)."
+        },
+        "archivedPlayers": {
+          "type": "object",
+          "description": "Native map of archived players."
+        },
+        "roundHistory": {
+          "type": "array",
+          "description": "Bounded list of completed rounds (max 200)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "envScope",
+        "shareCode",
+        "hostDisplayName",
+        "meetupName",
+        "viewingWorkoutDate",
+        "courts",
+        "activeMatches",
+        "queuedMatches",
+        "players",
+        "archivedPlayers",
+        "roundHistory",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BackupSlotDoc": {
+      "title": "BackupSlotDoc",
+      "description": "User-scoped cloud backup slot for one-click backup and restore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Environment scope."
+        },
+        "backupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique backup slot ID."
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Human-readable backup label."
+        },
+        "meetupName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Meetup name captured in backup."
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Backup filename."
+        },
+        "payload": {
+          "type": "object",
+          "description": "Native map of backed-up session state."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "envScope",
+        "backupId",
+        "label",
+        "meetupName",
+        "fileName",
+        "payload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminEntry": {
+      "title": "AdminEntry",
+      "description": "Trusted administrator UID registry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Administrator Firebase Auth UID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "NativeUserServerRecord": {
+      "title": "NativeUserServerRecord",
+      "description": "Server-only persistent record for app-native accounts accessed exclusively via Firebase Admin SDK.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Unique local account ID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Runtime environment scope."
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["local", "google"],
+          "description": "Account authentication type."
+        },
+        "identifier": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Primary login identifier."
+        },
+        "normalizedIdentifier": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Lowercase normalized identifier."
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "App-native login username."
+        },
+        "normalizedUsername": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Lowercase normalized username."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified email address."
+        },
+        "googleUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Linked Firebase/Google Auth UID for Google quick login."
+        },
+        "googleEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified Google account email linked to this native member account."
+        },
+        "googleLinkedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when the Google account was linked."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Member display name."
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["M", "F"],
+          "description": "Member gender."
+        },
+        "ageGroup": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Member age group."
+        },
+        "birthYear": {
+          "type": "integer",
+          "description": "Member birth year (derived from birthDate or legacy record)."
+        },
+        "birthDate": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 8,
+          "pattern": "^[0-9]{8}$",
+          "description": "Member birth date in 8-digit YYYYMMDD format."
+        },
+        "introRegion": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Optional member activity region."
+        },
+        "introClub": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional member badminton club or group name."
+        },
+        "introJoinSource": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional reason or channel through which the member joined."
+        },
+        "introMessage": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional free-form introduction (region, club, join reason, message) from the member."
+        },
+        "emailVerified": {
+          "type": "boolean",
+          "description": "Whether email 6-digit verification completed."
+        },
+        "termsAgreedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when service terms were accepted."
+        },
+        "privacyAgreedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when privacy policy was accepted."
+        },
+        "termsVersion": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Version identifier of the service terms and privacy policy accepted by the member."
+        },
+        "profileImage": {
+          "type": "string",
+          "maxLength": 320000,
+          "description": "Optional base64 profile image."
+        },
+        "profileUpdatedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds of last profile update."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "user"],
+          "description": "Account role."
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Admin approval status for native accounts (new accounts start as pending until approved by admin)."
+        },
+        "approvalReviewedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when an administrator approved or rejected the account."
+        },
+        "liveShareCode": {
+          "type": "string",
+          "maxLength": 48,
+          "description": "Active QR live scoreboard share code."
+        },
+        "passwordSalt": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Per-account scrypt salt (server-only)."
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Per-account scrypt hash (server-only)."
+        },
+        "autoLoginEnabled": {
+          "type": "boolean",
+          "description": "Whether the user opted into persistent auto-login on their latest login."
+        },
+        "lastLoginAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds of the user's most recent login."
+        },
+        "passwordUpdatedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds of the most recent password change or recovery."
+        },
+        "mustChangePassword": {
+          "type": "boolean",
+          "description": "Whether the account currently uses an issued temporary password."
+        },
+        "masterMemberCount": {
+          "type": "integer",
+          "description": "Cached count of registered master members for profile summary."
+        },
+        "workoutDateCount": {
+          "type": "integer",
+          "description": "Cached count of recorded workout dates for profile summary."
+        },
+        "playerCount": {
+          "type": "integer",
+          "description": "Cached count of today's session players for profile summary."
+        },
+        "appInstalled": {
+          "type": "boolean",
+          "description": "Whether the member last accessed from an installed PWA/TWA/APK app runtime."
+        },
+        "appRuntimeType": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Detected runtime environment identifier (browser, pwa_standalone, ios_standalone, android_twa, android_apk, etc.)."
+        },
+        "appInstalledAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when installed-app environment was detected or completed."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds when account was created."
+        }
+      },
+      "required": [
+        "id",
+        "envScope",
+        "identifier",
+        "normalizedIdentifier",
+        "displayName",
+        "passwordSalt",
+        "passwordHash",
+        "createdAt"
+      ]
+    },
+    "NativeVerificationCodeDoc": {
+      "title": "NativeVerificationCodeDoc",
+      "description": "Server-only hashed 6-digit email verification code challenge for registration, Find ID, and Find Password.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Deterministic scoped challenge document ID."
+        },
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Runtime environment scope."
+        },
+        "purpose": {
+          "type": "string",
+          "enum": ["register", "find_id", "find_password"],
+          "description": "Verification workflow purpose."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Normalized recipient email address."
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Matched native account ID for recovery flows."
+        },
+        "codeDigest": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "HMAC-SHA256 digest of the 6-digit code."
+        },
+        "expiresAt": {
+          "type": "integer",
+          "description": "Expiration timestamp in epoch milliseconds."
+        },
+        "sentAt": {
+          "type": "integer",
+          "description": "Code issue timestamp in epoch milliseconds."
+        },
+        "attempts": {
+          "type": "integer",
+          "description": "Number of failed verification attempts."
+        },
+        "consumed": {
+          "type": "boolean",
+          "description": "Whether this single-use code has been consumed."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Last update timestamp in epoch milliseconds."
+        }
+      },
+      "required": [
+        "id",
+        "envScope",
+        "purpose",
+        "email",
+        "codeDigest",
+        "expiresAt",
+        "sentAt",
+        "attempts",
+        "consumed",
+        "updatedAt"
+      ]
+    },
+    "NativeUserEnvelopeDoc": {
+      "title": "NativeUserEnvelopeDoc",
+      "description": "Server-only persistent cloud sync envelope for an app-native account.",
+      "type": "object",
+      "properties": {
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Runtime environment scope."
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Owner local account ID."
+        },
+        "identifier": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Owner identifier."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Monotonic sync version."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds of last cloud sync."
+        },
+        "chunked": {
+          "type": "boolean",
+          "description": "Whether large data entries are stored in the chunks subcollection."
+        },
+        "data": {
+          "type": "object",
+          "description": "Synced key-value storage map."
+        }
+      },
+      "required": ["envScope", "userId", "identifier", "version", "updatedAt", "chunked", "data"]
+    },
+    "NativeEnvelopeChunkDoc": {
+      "title": "NativeEnvelopeChunkDoc",
+      "description": "Server-only chunk document for oversized native cloud sync payloads.",
+      "type": "object",
+      "properties": {
+        "dataKey": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Storage key name."
+        },
+        "partIndex": {
+          "type": "integer",
+          "description": "Zero-based chunk order index."
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 600000,
+          "description": "Chunk payload segment."
+        }
+      },
+      "required": ["dataKey", "partIndex", "value"]
+    },
+    "NativeBackupSlotDoc": {
+      "title": "NativeBackupSlotDoc",
+      "description": "Server-only persistent backup slot for file export and restore.",
+      "type": "object",
+      "properties": {
+        "envScope": {
+          "type": "string",
+          "enum": ["preview", "production"],
+          "description": "Runtime environment scope."
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Backup slot ID."
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Backup filename."
+        },
+        "createdAt": {
+          "type": "integer",
+          "description": "Creation epoch milliseconds."
+        },
+        "memberCount": {
+          "type": "integer",
+          "description": "Master member count snapshot."
+        },
+        "playerCount": {
+          "type": "integer",
+          "description": "Active player count snapshot."
+        },
+        "jsonContent": {
+          "type": "string",
+          "maxLength": 750000,
+          "description": "Serialized backup payload."
+        }
+      },
+      "required": ["envScope", "id", "fileName", "createdAt", "memberCount", "playerCount", "jsonContent"]
+    },
+    "NativeRuntimeConfigDoc": {
+      "title": "NativeRuntimeConfigDoc",
+      "description": "Server-only runtime configuration such as HMAC session signing secret and MintonMatchMaker app brand metadata.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Configuration key."
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Server-only configuration value."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Last update epoch milliseconds."
+        }
+      },
+      "required": ["key", "value", "updatedAt"]
+    },
+    "NativeVoiceAnnouncementRelayDoc": {
+      "title": "NativeVoiceAnnouncementRelayDoc",
+      "description": "Server-only cross-instance real-time court voice announcement relay document (no client SDK access).",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Unique voice announcement event identifier."
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Authenticated account ID for same-account multi-device relay."
+        },
+        "shareCode": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "QR live board share code for live viewer relay."
+        },
+        "senderClientId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Originating tab/device client identifier."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["announce", "stop"],
+          "description": "Voice playback command."
+        },
+        "matchId": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Target court match identifier."
+        },
+        "courtName": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Target court display name."
+        },
+        "courtNumber": {
+          "type": "integer",
+          "description": "Target court number."
+        },
+        "displayText": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Formatted announcement display text."
+        },
+        "timestamp": {
+          "type": "integer",
+          "description": "Authoritative server UTC epoch milliseconds when the event was published."
+        },
+        "originInstanceId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Originating backend container instance identifier."
+        },
+        "relayedAt": {
+          "type": "integer",
+          "description": "Authoritative server UTC epoch milliseconds when relayed to Firestore."
+        }
+      },
+      "required": ["eventId", "action", "timestamp", "originInstanceId", "relayedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "User non-PII account metadata and dashboard summary counts."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "PII-isolated private user profile (email and profile image) at docId='profile'."
+    },
+    "/users/{userId}/workspaces/{envScope}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Environment-isolated active session workspace ('preview' or 'production')."
+    },
+    "/users/{userId}/masterMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/MasterMemberDoc" },
+      "description": "Scalable subcollection storing all registered club master members."
+    },
+    "/users/{userId}/workoutRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/WorkoutRecordDoc" },
+      "description": "Scalable subcollection storing per-date workout records."
+    },
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupSlotDoc" },
+      "description": "Per-user cloud backup slots."
+    },
+    "/liveBoards/{shareCode}": {
+      "schema": { "$ref": "#/entities/LiveBoardDoc" },
+      "description": "Public read-only QR live scoreboard snapshot accessible by exact shareCode."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminEntry" },
+      "description": "Trusted administrator UID registry."
+    },
+    "/nativeUsers/{docId}": {
+      "schema": { "$ref": "#/entities/NativeUserServerRecord" },
+      "description": "Server-only persistent app-native member accounts (no client SDK access)."
+    },
+    "/nativeVerificationCodes/{docId}": {
+      "schema": { "$ref": "#/entities/NativeVerificationCodeDoc" },
+      "description": "Server-only persistent 6-digit email verification code challenges (no client SDK access)."
+    },
+    "/nativeUserEnvelopes/{docId}": {
+      "schema": { "$ref": "#/entities/NativeUserEnvelopeDoc" },
+      "description": "Server-only persistent cloud sync envelopes for app-native accounts (no client SDK access)."
+    },
+    "/nativeUserEnvelopes/{docId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/NativeEnvelopeChunkDoc" },
+      "description": "Server-only chunk documents for large native cloud sync envelopes (no client SDK access)."
+    },
+    "/nativeBackupSlots/{docId}": {
+      "schema": { "$ref": "#/entities/NativeBackupSlotDoc" },
+      "description": "Server-only persistent backup slots (no client SDK access)."
+    },
+    "/nativeRuntimeConfig/{configKey}": {
+      "schema": { "$ref": "#/entities/NativeRuntimeConfigDoc" },
+      "description": "Server-only runtime configuration including HMAC session signing key (no client SDK access)."
+    },
+    "/nativeVoiceAnnouncements/{docId}": {
+      "schema": { "$ref": "#/entities/NativeVoiceAnnouncementRelayDoc" },
+      "description": "Server-only cross-instance real-time voice announcement relay for same-account devices (no client SDK access)."
+    },
+    "/nativeQrVoiceAnnouncements/{docId}": {
+      "schema": { "$ref": "#/entities/NativeVoiceAnnouncementRelayDoc" },
+      "description": "Server-only cross-instance real-time voice announcement relay for public QR live boards (no client SDK access)."
+    }
+  }
+}

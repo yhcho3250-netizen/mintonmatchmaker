@@ -2,26 +2,138 @@
 <html lang="ko">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
-    <title>민턴 매치메이커 - 배드민턴 자동 복식 관리 시스템</title>
-    <meta name="description" content="배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 시스템" />
-    <meta property="og:title" content="민턴 매치메이커 - 배드민턴 자동 복식 관리 시스템" />
-    <meta property="og:description" content="배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 시스템" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>MintonMatchMaker - 배드민턴 자동 복식 관리 시스템</title>
+    <meta name="description" content="MintonMatchMaker (민턴 매치메이커) - 배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 시스템" />
+    <meta property="og:title" content="MintonMatchMaker - 배드민턴 자동 복식 관리 시스템" />
+    <meta property="og:description" content="MintonMatchMaker (민턴 매치메이커) - 배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 시스템" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#020617" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="민턴매치메이커" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="MintonMatchMaker" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=mmm-loding-2" />
+    <link rel="apple-touch-startup-image" href="/pwa-maskable-512x512.png?v=mmm-loding-2" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="preload" as="image" href="/assets/aistudio/MMM_loding_727adbc1.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <style>
+      #app-launch-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background-color: #ffffff;
+        opacity: 1;
+        transition: opacity 260ms ease-out;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      html.dark #app-launch-splash {
+        background-color: #020617;
+      }
+      #app-launch-splash img {
+        width: min(62vw, 240px);
+        max-width: 240px;
+        height: auto;
+        object-fit: contain;
+        pointer-events: none;
+        display: block;
+      }
+    </style>
+    <script>
+      (function () {
+        window.__appLaunchSplashShownAt = Date.now();
+        try {
+          var saved = localStorage.getItem('minton_matchmaker_theme_v1');
+          var mode = saved === 'night' ? 'night' : 'dark';
+          var isDark = mode === 'dark';
+          var root = document.documentElement;
+          var barColor = isDark ? '#020617' : '#f8fafc';
+          var navColor = isDark ? '#020617' : '#f1f5f9';
+          var pageBg = isDark ? '#020617' : '#f1f5f9';
+          if (isDark) {
+            root.classList.add('dark');
+            root.style.colorScheme = 'dark';
+          } else {
+            root.classList.remove('dark');
+            root.style.colorScheme = 'light';
+          }
+          root.style.backgroundColor = pageBg;
+          root.style.setProperty('--app-status-bar-color', barColor);
+          root.style.setProperty('--app-nav-bar-color', navColor);
+          root.dataset.theme = mode;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', barColor);
+          var appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+          if (appleMeta) appleMeta.setAttribute('content', isDark ? 'black-translucent' : 'default');
+          if (window.AndroidBridge) {
+            if (typeof window.AndroidBridge.getSystemInsetsJson === 'function') {
+              try {
+                var rawInsets = window.AndroidBridge.getSystemInsetsJson();
+                if (rawInsets) {
+                  var insets = JSON.parse(rawInsets);
+                  var topPx = Math.max(0, Number(insets.top) || 0);
+                  var bottomPx = Math.max(0, Number(insets.bottom) || 0);
+                  var leftPx = Math.max(0, Number(insets.left) || 0);
+                  var rightPx = Math.max(0, Number(insets.right) || 0);
+                  root.style.setProperty('--android-inset-top', topPx + 'px');
+                  root.style.setProperty('--android-inset-bottom', bottomPx + 'px');
+                  root.style.setProperty('--android-inset-left', leftPx + 'px');
+                  root.style.setProperty('--android-inset-right', rightPx + 'px');
+                  root.dataset.androidEdgeToEdge = (topPx > 0 || bottomPx > 0 || leftPx > 0 || rightPx > 0) ? 'true' : 'false';
+                }
+              } catch (insetErr) {
+                // ignore
+              }
+            }
+            if (typeof window.AndroidBridge.setSystemBarColors === 'function') {
+              window.AndroidBridge.setSystemBarColors(barColor, navColor, !isDark, mode);
+            } else if (typeof window.AndroidBridge.setThemeMode === 'function') {
+              window.AndroidBridge.setThemeMode(mode);
+            }
+          }
+        } catch (e) {
+          document.documentElement.classList.add('dark');
+          document.documentElement.style.backgroundColor = '#020617';
+        }
+        try {
+          window.addEventListener('beforeinstallprompt', function (ev) {
+            ev.preventDefault();
+            window.__deferredPWAInstallPrompt = ev;
+          });
+          window.addEventListener('appinstalled', function () {
+            window.__pwaInstalledThisSession = true;
+            window.__deferredPWAInstallPrompt = null;
+          });
+        } catch (e) {
+          // ignore
+        }
+        window.setTimeout(function () {
+          var el = document.getElementById('app-launch-splash');
+          if (el) {
+            el.style.pointerEvents = 'none';
+            el.style.opacity = '0';
+            window.setTimeout(function () {
+              if (el && el.parentNode) el.parentNode.removeChild(el);
+            }, 280);
+          }
+        }, 4000);
+      })();
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-emerald-500 selection:text-slate-950 min-h-screen">
+  <body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-emerald-500 selection:text-slate-950 min-h-screen transition-colors duration-200">
+    <div id="app-launch-splash" aria-label="MintonMatchMaker">
+      <img src="/assets/aistudio/MMM_loding_727adbc1.png" alt="MintonMatchMaker" decoding="sync" fetchpriority="high" />
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

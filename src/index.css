@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-sans: 'Plus Jakarta Sans', 'Noto Sans KR', system-ui, -apple-system, sans-serif;
@@ -13,6 +14,128 @@ body {
   touch-action: pan-x pan-y;
 }
 
+:root {
+  --android-inset-top: 0px;
+  --android-inset-bottom: 0px;
+  --android-inset-left: 0px;
+  --android-inset-right: 0px;
+  --android-ime-bottom: 0px;
+  --app-safe-top: max(env(safe-area-inset-top, 0px), var(--android-inset-top, 0px));
+  --app-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--android-inset-bottom, 0px));
+  --app-safe-left: max(env(safe-area-inset-left, 0px), var(--android-inset-left, 0px));
+  --app-safe-right: max(env(safe-area-inset-right, 0px), var(--android-inset-right, 0px));
+}
+
+html {
+  background-color: #f1f5f9;
+}
+
+html.dark {
+  background-color: #020617;
+}
+
+.pt-safe {
+  padding-top: var(--app-safe-top);
+}
+
+.pb-safe {
+  padding-bottom: var(--app-safe-bottom);
+}
+
+.pl-safe {
+  padding-left: var(--app-safe-left);
+}
+
+.pr-safe {
+  padding-right: var(--app-safe-right);
+}
+
+.px-safe {
+  padding-left: var(--app-safe-left);
+  padding-right: var(--app-safe-right);
+}
+
+/* Harmonious edge-to-edge frosted status bar veil (blends scrolling content behind Android status bar icons) */
+.app-status-bar-veil {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: calc(var(--app-safe-top) + 10px);
+  pointer-events: none;
+  z-index: 45;
+  opacity: 0;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: linear-gradient(
+    to bottom,
+    rgba(241, 245, 249, 0.84) 0%,
+    rgba(241, 245, 249, 0.56) 62%,
+    rgba(241, 245, 249, 0) 100%
+  );
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
+}
+
+html.dark .app-status-bar-veil {
+  background: linear-gradient(
+    to bottom,
+    rgba(2, 6, 23, 0.82) 0%,
+    rgba(2, 6, 23, 0.52) 62%,
+    rgba(2, 6, 23, 0) 100%
+  );
+}
+
+html[data-header-hidden="true"] .app-status-bar-veil {
+  opacity: 1;
+}
+
+/* Full-width bottom-docked translucent frosted-glass navigation bar (extends seamlessly behind Android system nav bar) */
+.app-glass-bottom-bar {
+  background: rgba(255, 255, 255, 0.62);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  backdrop-filter: blur(22px) saturate(185%);
+  border-top: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 -8px 28px -10px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+html.dark .app-glass-bottom-bar {
+  background: rgba(2, 6, 23, 0.58);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
+  backdrop-filter: blur(22px) saturate(185%);
+  border-top: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    0 -10px 30px -10px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.app-glass-header {
+  background: rgba(255, 255, 255, 0.74);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  backdrop-filter: blur(18px) saturate(170%);
+}
+
+html.dark .app-glass-header {
+  background: rgba(2, 6, 23, 0.72);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  backdrop-filter: blur(18px) saturate(170%);
+}
+
+/* Compact top/bottom chrome automatically when smartphone rotates into short landscape mode */
+@media (orientation: landscape) and (max-height: 540px) {
+  .app-header-row {
+    height: 2.5rem !important;
+  }
+  .app-bottom-bar-row {
+    height: 2.875rem !important;
+  }
+}
+
+
+
 button,
 [role="button"],
 a,
@@ -24,20 +147,49 @@ textarea {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Custom scrollbars for court boards */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Custom scrollbars for desktop pointer devices only */
+@media (min-width: 768px) and (pointer: fine) {
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(226, 232, 240, 0.7);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.8);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(16, 185, 129, 0.7);
+  }
+  .dark ::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.6);
+  }
+  .dark ::-webkit-scrollbar-thumb {
+    background: rgba(51, 65, 85, 0.8);
+  }
+  .dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(16, 185, 129, 0.6);
+  }
 }
-::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(51, 65, 85, 0.8);
-  border-radius: 9999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(16, 185, 129, 0.6);
+
+/* Hide scrollbars across all pages, menus, and modals on mobile / touch devices */
+@media (max-width: 767px), (pointer: coarse) {
+  html,
+  body,
+  * {
+    -ms-overflow-style: none !important;
+    scrollbar-width: none !important;
+  }
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar,
+  *::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+    background: transparent !important;
+  }
 }
 
 /* 파트너 하트손잡기(HeartHandshake) 반짝반짝 애니메이션 */
@@ -210,4 +362,46 @@ textarea {
   text-shadow: 0 1px 3px rgba(2, 6, 23, 0.85) !important;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45) !important;
 }
+
+/* 코트 선수 배정(5초) 및 음성안내 재생 중 박스 내부 전용 노란색 깜빡임 강조 (테두리 발광 제거, 버튼·텍스트 가독성 및 클릭 방해 없음) */
+@keyframes courtYellowBlinkPulse {
+  0%, 100% {
+    opacity: 0.06;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.court-yellow-blink-overlay {
+  pointer-events: none;
+  border: none;
+  outline: none;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse at 50% 52%,
+    rgba(254, 240, 138, 0.48) 0%,
+    rgba(250, 204, 21, 0.30) 60%,
+    rgba(250, 204, 21, 0.10) 100%
+  );
+  animation: courtYellowBlinkPulse 0.85s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.dark .court-yellow-blink-overlay {
+  background: radial-gradient(
+    ellipse at 50% 52%,
+    rgba(250, 204, 21, 0.30) 0%,
+    rgba(250, 204, 21, 0.18) 60%,
+    rgba(234, 179, 8, 0.06) 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .court-yellow-blink-overlay {
+    animation: none;
+    opacity: 0.85;
+  }
+}
+
 

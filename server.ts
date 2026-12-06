@@ -1,10 +1,49 @@
+import crypto from 'crypto';
 import express from 'express';
-import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  type DbEnvScope,
+  type ServerBackupSlot,
+  deleteBackupSlotInEnv,
+  findBackupSlotByIdInEnv,
+  getAppBrandConfigInEnv,
+  listBackupSlotsInEnv,
+  saveBackupSlotInEnv,
+  syncAppBrandConfigInEnv,
+} from './src/db/repository.ts';
+import { registerNativeAuthRoutes } from './src/server/nativeAuthRoutes.ts';
+import { registerTtsRoutes } from './src/server/ttsRoutes.ts';
+import { registerLiveAnnouncementRoutes } from './src/server/liveAnnouncementRoutes.ts';
+import { registerAccountSyncRoutes } from './src/server/accountSyncRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+interface RuntimeEnvConfig {
+  envType: DbEnvScope;
+  serviceScope: string;
+}
+
+function resolveRuntimeEnvConfig(): RuntimeEnvConfig {
+  const kService = (process.env.K_SERVICE || '').trim();
+  const appUrl = (process.env.APP_URL || '').trim();
+  const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
+  const isExplicitPreview = /^ais-dev/i.test(kService) || /ais-dev-/i.test(appUrl);
+  const isExplicitProduction = /^ais-pre/i.test(kService) || /ais-pre-/i.test(appUrl);
+  const isPreview = isExplicitPreview
+    ? true
+    : isExplicitProduction
+    ? false
+    : nodeEnv !== 'production';
+  const envType: DbEnvScope = isPreview ? 'preview' : 'production';
+  const rawScope = kService || (isPreview ? 'preview_local' : 'production_local');
+  const serviceScope = rawScope.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || envType;
+  return { envType, serviceScope };
+}
+
+const RUNTIME_ENV = resolveRuntimeEnvConfig();
+const ENV_SCOPE: DbEnvScope = RUNTIME_ENV.envType;
 
 interface PreparedBackupEntry {
   fileName: string;
@@ -12,44 +51,31 @@ interface PreparedBackupEntry {
   createdAt: number;
 }
 
-export interface ServerBackupSlot {
-  id: string;
-  fileName: string;
-  createdAt: number;
-  memberCount: number;
-  playerCount: number;
-  jsonContent: string;
-}
-
 const preparedBackups = new Map<string, PreparedBackupEntry>();
 const BACKUP_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const SLOTS_FILE_PATH = path.join(__dirname, '.minton_backup_slots.json');
 const MAX_BACKUP_SLOTS = 20;
 
-function loadBackupSlotsFromDisk(): ServerBackupSlot[] {
-  try {
-    if (fs.existsSync(SLOTS_FILE_PATH)) {
-      const raw = fs.readFileSync(SLOTS_FILE_PATH, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed;
-      }
+interface ApkGoogleAuthRelaySession {
+  sessionId: string;
+  status: 'pending' | 'completed' | 'cancelled';
+  idToken?: string;
+  accessToken?: string;
+  errorMessage?: string;
+  createdAt: number;
+  completedAt?: number;
+}
+
+const apkAuthSessions = new Map<string, ApkGoogleAuthRelaySession>();
+const APK_AUTH_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+function cleanupExpiredApkAuthSessions(): void {
+  const now = Date.now();
+  apkAuthSessions.forEach((entry, key) => {
+    if (now - entry.createdAt > APK_AUTH_TTL_MS) {
+      apkAuthSessions.delete(key);
     }
-  } catch {
-    // ignore
-  }
-  return [];
+  });
 }
-
-function saveBackupSlotsToDisk(slots: ServerBackupSlot[]): void {
-  try {
-    fs.writeFileSync(SLOTS_FILE_PATH, JSON.stringify(slots, null, 2), 'utf-8');
-  } catch {
-    // ignore
-  }
-}
-
-let backupSlots: ServerBackupSlot[] = loadBackupSlotsFromDisk();
 
 function cleanupExpiredBackups(): void {
   const now = Date.now();
@@ -63,7 +89,7 @@ function cleanupExpiredBackups(): void {
 function sanitizeFileName(rawName: unknown): string {
   const fallbackDate = new Date().toISOString().slice(0, 10);
   if (typeof rawName !== 'string' || !rawName.trim()) {
-    return `민턴매치메이커_기기내부데이터_${fallbackDate}.json`;
+    return `MintonMatchMaker_기기내부데이터_${fallbackDate}.json`;
   }
   const cleaned = rawName.trim().replace(/[\\/:*?"<>|]/g, '_');
   return cleaned.toLowerCase().endsWith('.json') ? cleaned : `${cleaned}.json`;
@@ -98,8 +124,28 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('X-Minton-Env', ENV_SCOPE);
+    res.setHeader('X-App-Brand', 'MintonMatchMaker');
+    next();
+  });
+
+  // 0) App Brand Metadata (synced with Firestore nativeRuntimeConfig)
+  app.get('/api/app/brand', async (_req, res) => {
+    const brand = await getAppBrandConfigInEnv(ENV_SCOPE);
+    res.json({ success: true, brand });
+  });
+
+  // 0.5) Lightweight authoritative server UTC clock endpoint for cross-device timer & event sync
+  app.get('/api/server-time', (_req, res) => {
+    res.json({ ok: true, serverNow: Date.now() });
+  });
+
   // 1) Prepare backup download & external browser save page URL
-  app.post('/api/backup-prepare', (req, res) => {
+  app.post('/api/backup-prepare', async (req, res) => {
     try {
       cleanupExpiredBackups();
       const fileName = sanitizeFileName(req.body?.fileName);
@@ -115,7 +161,6 @@ async function startServer() {
         createdAt: Date.now(),
       });
 
-      // Also save or update in backupSlots so APK users always have an instant in-app backup copy
       if (req.body?.saveSlot !== false) {
         let memberCount = 0;
         let playerCount = 0;
@@ -127,7 +172,7 @@ async function startServer() {
           if (Array.isArray(members)) memberCount = members.length;
           if (Array.isArray(players)) playerCount = players.length;
         } catch {
-          // ignore
+          // ignore malformed preview counts
         }
 
         const newSlot: ServerBackupSlot = {
@@ -138,11 +183,11 @@ async function startServer() {
           playerCount,
           jsonContent,
         };
-        backupSlots = [newSlot, ...backupSlots.filter((s) => s.fileName !== fileName)].slice(
-          0,
-          MAX_BACKUP_SLOTS
-        );
-        saveBackupSlotsToDisk(backupSlots);
+        try {
+          await saveBackupSlotInEnv(ENV_SCOPE, newSlot, MAX_BACKUP_SLOTS);
+        } catch (slotErr) {
+          console.error('Failed to persist backup slot:', slotErr);
+        }
       }
 
       res.json({
@@ -158,100 +203,46 @@ async function startServer() {
   });
 
   // 2) External Browser Save Page (Content-Type: text/html)
-  // When opened via median.window.open(url, 'external'), this opens in Chrome / Samsung Internet
-  // and immediately triggers the browser's native Save File dialog without Android ACTION_VIEW errors!
-  app.get('/api/backup-browser-save/:token', (req, res) => {
-    cleanupExpiredBackups();
-    const token = req.params.token;
-    const entry =
-      preparedBackups.get(token) || backupSlots.find((s) => s.id === token);
-    if (!entry) {
-      res
-        .status(404)
-        .setHeader('Content-Type', 'text/html; charset=utf-8')
-        .send(
-          '<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>백업 만료</title></head><body style="background:#0f172a;color:#fff;font-family:sans-serif;padding:24px;text-align:center;"><h3>백업 링크가 만료되었습니다. 앱에서 다시 시도해주세요.</h3></body></html>'
-        );
-      return;
-    }
+  app.get('/api/backup-browser-save/:token', async (req, res) => {
+    try {
+      cleanupExpiredBackups();
+      const token = req.params.token;
+      const entry =
+        preparedBackups.get(token) || (await findBackupSlotByIdInEnv(ENV_SCOPE, token).catch(() => null));
+      if (!entry) {
+        res
+          .status(404)
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .send(
+            '<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>백업 만료</title></head><body style="background:#0f172a;color:#fff;font-family:sans-serif;padding:24px;text-align:center;"><h3>백업 링크가 만료되었습니다. 앱에서 다시 시도해주세요.</h3></body></html>'
+          );
+        return;
+      }
 
-    const safeFileName = sanitizeFileName(entry.fileName);
-    const base64Json = Buffer.from(entry.jsonContent, 'utf-8').toString('base64');
+      const safeFileName = sanitizeFileName(entry.fileName);
+      const base64Json = Buffer.from(entry.jsonContent, 'utf-8').toString('base64');
 
-    const html = `<!doctype html>
+      const html = `<!doctype html>
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>민턴 매치메이커 - 기기 파일 저장</title>
+  <title>MintonMatchMaker - 기기 파일 저장</title>
   <style>
-    body {
-      margin: 0;
-      padding: 24px 16px;
-      background: #020617;
-      color: #f8fafc;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 90vh;
-    }
-    .card {
-      width: 100%;
-      max-width: 400px;
-      background: #0f172a;
-      border: 1px solid #334155;
-      border-radius: 16px;
-      padding: 22px;
-      box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5);
-      text-align: center;
-    }
+    body { margin: 0; padding: 24px 16px; background: #020617; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 90vh; }
+    .card { width: 100%; max-width: 400px; background: #0f172a; border: 1px solid #334155; border-radius: 16px; padding: 22px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); text-align: center; }
     h2 { margin: 0 0 6px; font-size: 17px; color: #fff; }
     p { margin: 0 0 14px; font-size: 12px; color: #94a3b8; line-height: 1.5; }
-    .filename {
-      background: #020617;
-      border: 1px solid #475569;
-      border-radius: 10px;
-      padding: 9px 12px;
-      font-family: monospace;
-      font-size: 12px;
-      color: #e2e8f0;
-      word-break: break-all;
-      margin-bottom: 16px;
-    }
-    .btn {
-      display: block;
-      width: 100%;
-      box-sizing: border-box;
-      padding: 12px 16px;
-      border-radius: 12px;
-      border: none;
-      font-size: 13px;
-      font-weight: 700;
-      cursor: pointer;
-      margin-bottom: 8px;
-      text-decoration: none;
-    }
-    .btn-primary {
-      background: #a855f7;
-      color: #ffffff;
-    }
-    .btn-secondary {
-      background: #1e293b;
-      color: #cbd5e1;
-      border: 1px solid #334155;
-    }
-    .status {
-      font-size: 12px;
-      color: #34d399;
-      margin-top: 10px;
-      font-weight: 600;
-    }
+    .filename { background: #020617; border: 1px solid #475569; border-radius: 10px; padding: 9px 12px; font-family: monospace; font-size: 12px; color: #e2e8f0; word-break: break-all; margin-bottom: 16px; }
+    .btn { display: block; width: 100%; box-sizing: border-box; padding: 12px 16px; border-radius: 12px; border: none; font-size: 13px; font-weight: 700; cursor: pointer; margin-bottom: 8px; text-decoration: none; }
+    .btn-primary { background: #a855f7; color: #ffffff; }
+    .btn-secondary { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
+    .status { font-size: 12px; color: #34d399; margin-top: 10px; font-weight: 600; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2 id="pageTitle">민턴 매치메이커 기기 파일 저장</h2>
+    <h2 id="pageTitle">MintonMatchMaker 기기 파일 저장</h2>
     <p id="pageDesc">백업 파일(.json)을 기기에 저장하거나 다른 앱으로 직접 전송합니다.</p>
     <div class="filename" id="fname"></div>
     <button type="button" class="btn btn-primary" id="shareBtn">다른 앱(카카오톡·메모장 등)으로 .json 파일 공유</button>
@@ -307,18 +298,14 @@ async function startServer() {
             } catch (e) {}
           }
           if (!chosenFile) {
-            try {
-              chosenFile = new File([jsonText], fileName, { type: 'application/json' });
-            } catch (e) {}
+            try { chosenFile = new File([jsonText], fileName, { type: 'application/json' }); } catch (e) {}
           }
           if (chosenFile) {
             navigator.share({ files: [chosenFile] }).then(function() {
               document.getElementById('statusMsg').textContent = '.json 백업 파일 공유가 완료되었습니다.';
             }).catch(function(err) {
               if (err && err.name === 'AbortError') return;
-              navigator.share({ files: [chosenFile], title: fileName }).catch(function() {
-                triggerDownload();
-              });
+              navigator.share({ files: [chosenFile], title: fileName }).catch(function() { triggerDownload(); });
             });
             return;
           }
@@ -345,61 +332,84 @@ async function startServer() {
 </body>
 </html>`;
 
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(200).send(html);
-  });
-
-  // 3) In-app Server Backup Slots API (allows instant 1-tap save & restore inside APK without external file viewer apps)
-  app.get('/api/backup-slots', (_req, res) => {
-    const summaries = backupSlots.map((s) => ({
-      id: s.id,
-      fileName: s.fileName,
-      createdAt: s.createdAt,
-      memberCount: s.memberCount,
-      playerCount: s.playerCount,
-    }));
-    res.json({ success: true, slots: summaries });
-  });
-
-  app.get('/api/backup-slots/:id', (req, res) => {
-    const slot = backupSlots.find((s) => s.id === req.params.id);
-    if (!slot) {
-      res.status(404).json({ success: false, message: '저장된 백업을 찾을 수 없습니다.' });
-      return;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).send(html);
+    } catch {
+      res.status(500).send('백업 페이지를 불러오지 못했습니다.');
     }
-    res.json({ success: true, slot });
   });
 
-  app.delete('/api/backup-slots/:id', (req, res) => {
-    backupSlots = backupSlots.filter((s) => s.id !== req.params.id);
-    saveBackupSlotsToDisk(backupSlots);
-    res.json({ success: true });
+  // 3) In-app Server Backup Slots API
+  app.get('/api/backup-slots', async (_req, res) => {
+    try {
+      const slots = await listBackupSlotsInEnv(ENV_SCOPE, MAX_BACKUP_SLOTS);
+      const summaries = slots.map((s) => ({
+        id: s.id,
+        fileName: s.fileName,
+        createdAt: s.createdAt,
+        memberCount: s.memberCount,
+        playerCount: s.playerCount,
+      }));
+      res.json({ success: true, slots: summaries });
+    } catch {
+      res.status(500).json({ success: false, slots: [], message: '저장된 백업 목록을 불러오지 못했습니다.' });
+    }
+  });
+
+  app.get('/api/backup-slots/:id', async (req, res) => {
+    try {
+      const slot = await findBackupSlotByIdInEnv(ENV_SCOPE, req.params.id);
+      if (!slot) {
+        res.status(404).json({ success: false, message: '저장된 백업을 찾을 수 없습니다.' });
+        return;
+      }
+      res.json({ success: true, slot });
+    } catch {
+      res.status(500).json({ success: false, message: '백업 슬롯을 불러오지 못했습니다.' });
+    }
+  });
+
+  app.delete('/api/backup-slots/:id', async (req, res) => {
+    try {
+      await deleteBackupSlotInEnv(ENV_SCOPE, req.params.id);
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ success: false, message: '백업 슬롯 삭제에 실패했습니다.' });
+    }
   });
 
   // 4) Direct HTTP GET/POST download endpoints
-  app.get('/api/backup-download/:token/:fileName', (req, res) => {
-    cleanupExpiredBackups();
-    const token = req.params.token;
-    const entry =
-      preparedBackups.get(token) || backupSlots.find((s) => s.id === token);
-    if (!entry) {
-      res.status(404).send('Backup download link expired or not found.');
-      return;
+  app.get('/api/backup-download/:token/:fileName', async (req, res) => {
+    try {
+      cleanupExpiredBackups();
+      const token = req.params.token;
+      const entry =
+        preparedBackups.get(token) || (await findBackupSlotByIdInEnv(ENV_SCOPE, token).catch(() => null));
+      if (!entry) {
+        res.status(404).send('Backup download link expired or not found.');
+        return;
+      }
+      sendAttachmentDownload(res, entry.fileName, entry.jsonContent);
+    } catch {
+      res.status(500).send('Failed to download backup.');
     }
-    sendAttachmentDownload(res, entry.fileName, entry.jsonContent);
   });
 
-  app.get('/api/backup-download/:token', (req, res) => {
-    cleanupExpiredBackups();
-    const token = req.params.token;
-    const entry =
-      preparedBackups.get(token) || backupSlots.find((s) => s.id === token);
-    if (!entry) {
-      res.status(404).send('Backup download link expired or not found.');
-      return;
+  app.get('/api/backup-download/:token', async (req, res) => {
+    try {
+      cleanupExpiredBackups();
+      const token = req.params.token;
+      const entry =
+        preparedBackups.get(token) || (await findBackupSlotByIdInEnv(ENV_SCOPE, token).catch(() => null));
+      if (!entry) {
+        res.status(404).send('Backup download link expired or not found.');
+        return;
+      }
+      sendAttachmentDownload(res, entry.fileName, entry.jsonContent);
+    } catch {
+      res.status(500).send('Failed to download backup.');
     }
-    sendAttachmentDownload(res, entry.fileName, entry.jsonContent);
   });
 
   app.post('/api/backup-download', (req, res) => {
@@ -411,12 +421,183 @@ async function startServer() {
     sendAttachmentDownload(res, fileName, jsonContent);
   });
 
+  // 5) Android APK External System Browser Google OAuth Credential Relay
+  app.post('/api/apk-auth/start', (_req, res) => {
+    try {
+      cleanupExpiredApkAuthSessions();
+      const sessionId = `apk_${Date.now()}_${crypto.randomBytes(12).toString('hex')}`;
+      apkAuthSessions.set(sessionId, {
+        sessionId,
+        status: 'pending',
+        createdAt: Date.now(),
+      });
+      res.json({
+        success: true,
+        sessionId,
+        bridgePath: `/?apk_google_auth=${encodeURIComponent(sessionId)}`,
+      });
+    } catch {
+      res.status(500).json({ success: false, message: 'Failed to create APK auth session.' });
+    }
+  });
+
+  app.get('/api/apk-auth/poll/:sessionId', (req, res) => {
+    try {
+      cleanupExpiredApkAuthSessions();
+      const sessionId = String(req.params.sessionId || '').trim();
+      const entry = apkAuthSessions.get(sessionId);
+      if (!entry) {
+        res.json({ success: true, status: 'expired' });
+        return;
+      }
+      if (entry.status === 'completed') {
+        res.json({
+          success: true,
+          status: 'completed',
+          idToken: entry.idToken || '',
+          accessToken: entry.accessToken || '',
+        });
+        return;
+      }
+      if (entry.status === 'cancelled') {
+        res.json({
+          success: true,
+          status: 'cancelled',
+          errorMessage: entry.errorMessage,
+        });
+        return;
+      }
+      res.json({ success: true, status: 'pending' });
+    } catch {
+      res.status(500).json({ success: false, status: 'expired' });
+    }
+  });
+
+  app.post('/api/apk-auth/complete/:sessionId', (req, res) => {
+    try {
+      cleanupExpiredApkAuthSessions();
+      const sessionId = String(req.params.sessionId || '').trim();
+      const entry = apkAuthSessions.get(sessionId);
+      if (!entry) {
+        res.status(404).json({
+          success: false,
+          message: '인증 대기 시간이 만료되었습니다. 앱에서 다시 로그인 버튼을 눌러주세요.',
+        });
+        return;
+      }
+      const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+      const accessToken =
+        typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+      if (!idToken && !accessToken) {
+        res.status(400).json({
+          success: false,
+          message: 'Google 인증 토큰이 전달되지 않았습니다.',
+        });
+        return;
+      }
+      entry.status = 'completed';
+      entry.idToken = idToken;
+      entry.accessToken = accessToken;
+      entry.completedAt = Date.now();
+      apkAuthSessions.set(sessionId, entry);
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ success: false, message: '인증 완료 처리에 실패했습니다.' });
+    }
+  });
+
+  app.post('/api/apk-auth/cancel/:sessionId', (req, res) => {
+    try {
+      cleanupExpiredApkAuthSessions();
+      const sessionId = String(req.params.sessionId || '').trim();
+      const entry = apkAuthSessions.get(sessionId);
+      if (entry && entry.status === 'pending') {
+        entry.status = 'cancelled';
+        entry.errorMessage =
+          typeof req.body?.errorMessage === 'string' ? req.body.errorMessage : undefined;
+        apkAuthSessions.set(sessionId, entry);
+      }
+      res.json({ success: true });
+    } catch {
+      res.status(500).json({ success: false });
+    }
+  });
+
+  // 6) Native App Registration, 6-Digit Email Verification, Cloud Sync & Admin Native DB
+  registerNativeAuthRoutes(app, ENV_SCOPE);
+
+  // 7) Natural Korean Neural TTS for Court Entry Announcements
+  registerTtsRoutes(app);
+
+  // 8) Real-Time Court Voice Announcement Broadcast to Open QR Live Boards
+  registerLiveAnnouncementRoutes(app);
+
+  // 9) Ultra-Fast Multi-Device Account Data Sync Stream & Delta Relay
+  registerAccountSyncRoutes(app, ENV_SCOPE);
+
+  // Clean 404 JSON for any unknown or removed legacy /api/* endpoints
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ success: false, message: 'Not found' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    if (process.env.DISABLE_HMR === 'true') {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed?.code) {
+            next();
+            return;
+          }
+          const patchedCode = transformed.code
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+            )
+            .replace(
+              'setupForwardConsoleHandler(transport, forwardConsole);',
+              '/* Console forwarding disabled via DISABLE_HMR=true */'
+            )
+            .replace(
+              'throw new SendBeforeConnectError("send was called before connect");',
+              'return;'
+            )
+            .replace(
+              'throw new SendBeforeConnectError("invoke was called before connect");',
+              'return;'
+            );
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.status(200).send(patchedCode);
+        } catch {
+          next();
+        }
+      });
+
+      app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).send('export default function registerDevSW() {}\n');
+      });
+
+      app.get('/dev-sw.js', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res
+          .status(200)
+          .send(
+            "self.addEventListener('install', () => self.skipWaiting());\n" +
+              "self.addEventListener('activate', (e) => {\n" +
+              '  e.waitUntil(self.registration.unregister());\n' +
+              '});\n'
+          );
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
@@ -427,7 +608,8 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://0.0.0.0:${PORT}`);
+    console.log(`MintonMatchMaker server running on http://0.0.0.0:${PORT}`);
+    void syncAppBrandConfigInEnv(ENV_SCOPE);
   });
 }
 

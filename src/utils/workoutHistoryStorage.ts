@@ -205,7 +205,7 @@ export function didWorkoutStartAfterFourAmBoundary(
   });
 
   if (timestamps.length === 0) return false;
-  return Math.min(...timestamps) >= boundaryFourAmMs;
+  return Math.max(...timestamps) >= boundaryFourAmMs;
 }
 
 /**
@@ -329,6 +329,7 @@ export function sanitizeWorkoutSnapshotForStorage<
     const nextP: Player = { ...p };
     if (nextP.partnerId && isTestId(nextP.partnerId)) {
       nextP.partnerId = undefined;
+      nextP.partnerColorId = undefined;
     }
     if (nextP.lastPartnerId && isTestId(nextP.lastPartnerId)) {
       nextP.lastPartnerId = undefined;
@@ -554,6 +555,40 @@ export function saveWorkoutRecords(
   return pruned;
 }
 
+function areWorkoutRecordsContentEqual(
+  existing: DailyWorkoutRecord | undefined,
+  candidate: Omit<DailyWorkoutRecord, 'date' | 'updatedAt'>,
+  dateKey: string
+): boolean {
+  if (!existing) return false;
+  if (existing.date !== dateKey) return false;
+  try {
+    const existingComparable = {
+      meetupName: existing.meetupName,
+      players: existing.players,
+      courts: existing.courts,
+      activeMatches: existing.activeMatches,
+      queuedMatches: existing.queuedMatches,
+      roundHistory: existing.roundHistory,
+      archivedPlayers: existing.archivedPlayers,
+      options: existing.options,
+    };
+    const candidateComparable = {
+      meetupName: candidate.meetupName,
+      players: candidate.players,
+      courts: candidate.courts,
+      activeMatches: candidate.activeMatches,
+      queuedMatches: candidate.queuedMatches,
+      roundHistory: candidate.roundHistory,
+      archivedPlayers: candidate.archivedPlayers,
+      options: candidate.options,
+    };
+    return JSON.stringify(existingComparable) === JSON.stringify(candidateComparable);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 특정 날짜의 운동 기록 저장/업데이트 (테스트 선수 운동 기록 제외 및 1개월 초과 기록 자동 정리 포함)
  */
@@ -576,6 +611,9 @@ export function upsertDailyWorkoutRecord(
     snapshot.players.some((p) => isTestPlayerRecord(p));
 
   if (nonEmpty) {
+    if (areWorkoutRecordsContentEqual(records[dateKey], sanitized, dateKey)) {
+      return records;
+    }
     records[dateKey] = {
       ...sanitized,
       date: dateKey,
@@ -584,10 +622,15 @@ export function upsertDailyWorkoutRecord(
   } else {
     if (!hadTestDataOnly && options?.preserveExistingIfEmpty && records[dateKey]) {
       // 기존에 저장된 실제 운동 기록이 있으면 앱 초기 마운트 빈 상태로 덮어쓰지 않고 보존
-      return saveWorkoutRecords(records, now);
+      return records;
     }
     if (hadTestDataOnly || options?.removeIfEmpty !== false) {
+      if (!(dateKey in records)) {
+        return records;
+      }
       delete records[dateKey];
+    } else {
+      return records;
     }
   }
 
@@ -802,12 +845,18 @@ export function savePreMidnightRecord(
     : extractPreMidnightSnapshot(sanitizedInput, dateKey);
 
   if (isWorkoutSnapshotNonEmpty(targetSnapshot)) {
+    if (areWorkoutRecordsContentEqual(records[dateKey], targetSnapshot, dateKey)) {
+      return records;
+    }
     records[dateKey] = {
       ...targetSnapshot,
       date: dateKey,
       updatedAt: now.getTime(),
     };
   } else {
+    if (!(dateKey in records)) {
+      return records;
+    }
     delete records[dateKey];
   }
   const { pruned } = pruneOldWorkoutRecords(records, now);

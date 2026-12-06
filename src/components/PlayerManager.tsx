@@ -9,8 +9,8 @@ import {
   FIRST_ASSIGN_LATE_OFFSET_START_MS,
 } from '../utils/matchmaker';
 import { soundEffects } from '../utils/audio';
-import { INITIAL_SAMPLE_PLAYERS } from '../utils/sampleData';
 import {
+  User,
   UserPlus,
   Trash2,
   Users,
@@ -21,16 +21,17 @@ import {
   Search,
   ChevronDown,
   Edit2,
-  GripVertical,
   ListPlus,
   FlaskConical,
   Coffee,
   GraduationCap,
   Flag,
   DoorOpen,
+  Lock,
 } from 'lucide-react';
 import { PartnerModal } from './PartnerModal';
 import { PartnerDot } from './PartnerDot';
+import { ExclusionDot } from './ExclusionDot';
 import { CrossedRacketsIcon } from './CrossedRacketsIcon';
 import { MasterMemberModal } from './MasterMemberModal';
 import { MemberSelectModal } from './MemberSelectModal';
@@ -59,6 +60,7 @@ import {
   setDeviceStorageItem,
   subscribeDeviceStorageHydration,
 } from '../utils/deviceStorage';
+import { useBackHandler } from '../utils/backHandler';
 
 interface PlayerManagerProps {
   players: Player[];
@@ -67,11 +69,20 @@ interface PlayerManagerProps {
   queuedMatches?: CourtMatch[];
   archivedPlayers?: Record<string, Player>;
   onArchivePlayer?: (player: Player) => void;
+  onDeletePlayerCleanup?: (playerId: string) => number;
   onSetPlayerSpecialStatus?: (playerId: string, status: 'resting' | 'lesson' | 'last_match' | 'exited' | null) => void;
   masterMembers?: MasterMember[];
   onUpdateMasterMembers?: (members: MasterMember[]) => void;
-  onSyncMemberEdit?: (oldMember: MasterMember, updatedMember: MasterMember) => void;
+  onSyncMemberEdit?: (
+    oldMember: MasterMember,
+    updatedMember: MasterMember,
+    targetPlayerId?: string,
+    updatedConeNumber?: string | null
+  ) => void;
   onGenerateTestPlayers?: () => void;
+  isLoggedIn?: boolean;
+  isCloudSessionHydrating?: boolean;
+  onRequireLoginAlert?: () => void;
 }
 
 export const PlayerManager: React.FC<PlayerManagerProps> = ({
@@ -81,11 +92,15 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
   queuedMatches = [],
   archivedPlayers = {},
   onArchivePlayer,
+  onDeletePlayerCleanup,
   onSetPlayerSpecialStatus,
   masterMembers: propMasterMembers,
   onUpdateMasterMembers: propOnUpdateMasterMembers,
   onSyncMemberEdit,
   onGenerateTestPlayers,
+  isLoggedIn = false,
+  isCloudSessionHydrating = false,
+  onRequireLoginAlert,
 }) => {
   const [name, setName] = useState('');
   const [gender, setGender] = useState<Gender | null>(null);
@@ -93,11 +108,37 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [showPartnerModal, setShowPartnerModal] = useState(false);
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
+  const restoredNoticeTimerRef = useRef<number | null>(null);
   const newPlayerNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showRestoredNotice = useCallback((message: string, durationMs = 4500) => {
+    setRestoredNotice(message);
+    if (restoredNoticeTimerRef.current !== null) {
+      window.clearTimeout(restoredNoticeTimerRef.current);
+    }
+    restoredNoticeTimerRef.current = window.setTimeout(() => {
+      setRestoredNotice(null);
+      restoredNoticeTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (restoredNoticeTimerRef.current !== null) {
+        window.clearTimeout(restoredNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isLoggedIn && showPartnerModal) {
+      setShowPartnerModal(false);
+    }
+  }, [isLoggedIn, showPartnerModal]);
 
   // Master Members State (전체 회원 기기 내부 로컬 저장소 영구 보존 & 전 메뉴 동기화)
   const [localMasterMembers, setLocalMasterMembers] = useState<MasterMember[]>(() =>
-    loadMasterMembersFromStorage()
+    propMasterMembers ?? loadMasterMembersFromStorage()
   );
   const masterMembers = propMasterMembers ?? localMasterMembers;
   const masterMembersRef = useRef<MasterMember[]>(masterMembers);
@@ -107,6 +148,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
   const [showBulkRegisterModal, setShowBulkRegisterModal] = useState(false);
   const [showTestConfirmModal, setShowTestConfirmModal] = useState(false);
   const [statusConfirmPlayer, setStatusConfirmPlayer] = useState<Player | null>(null);
+  const [attendanceReleaseConfirmPlayer, setAttendanceReleaseConfirmPlayer] = useState<Player | null>(null);
 
   // Cone Number Prompt State for Adding Participant
   const [pendingAddPlayer, setPendingAddPlayer] = useState<{
@@ -186,6 +228,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
 
   const handleUpdateMasterMembers = useCallback(
     (updated: MasterMember[]) => {
+      masterMembersRef.current = updated;
       setLocalMasterMembers(updated);
       saveMasterMembersToStorage(updated);
       if (propOnUpdateMasterMembers) {
@@ -195,17 +238,32 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     [propOnUpdateMasterMembers]
   );
 
+  // 로그아웃 상태에서는 일괄 등록 및 전체 회원 모달이 열려 있지 않도록 보장
+  useEffect(() => {
+    if (!isLoggedIn) {
+      if (showMasterMemberModal) setShowMasterMemberModal(false);
+      if (showBulkRegisterModal) setShowBulkRegisterModal(false);
+    }
+  }, [isLoggedIn, showMasterMemberModal, showBulkRegisterModal]);
+
   // 당일 참가자 명단과 전체 회원의 1:1 ID 연동 및 상대평가 지각 오프셋 보정
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     if (players.length > 0) {
-      const { updatedMembers, updatedPlayers, hasMemberChanges, hasPlayerChanges } =
-        syncPlayersAndMasterMembers(players, masterMembers);
+      let basePlayers = players;
+      let hasPlayerChanges = false;
 
-      if (hasMemberChanges) {
-        handleUpdateMasterMembers(updatedMembers);
+      if (isLoggedIn) {
+        const synced = syncPlayersAndMasterMembers(players, masterMembers);
+        if (synced.hasMemberChanges) {
+          handleUpdateMasterMembers(synced.updatedMembers);
+        }
+        if (synced.hasPlayerChanges) {
+          basePlayers = synced.updatedPlayers;
+          hasPlayerChanges = true;
+        }
       }
 
-      const basePlayers = hasPlayerChanges ? updatedPlayers : players;
       const recalculated = recalculateRelativeLateOffsets(
         basePlayers,
         activeMatches,
@@ -222,7 +280,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         onUpdatePlayers(recalculated);
       }
     }
-  }, [players.length, activeMatches, queuedMatches]);
+  }, [players.length, activeMatches, queuedMatches, isLoggedIn, isCloudSessionHydrating]);
 
   // Execute Adding Single Player
   const executeAddPlayer = (
@@ -243,11 +301,14 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         ? String(coneNumber).trim()
         : undefined;
 
-    // 전체 회원(masterMembers)과의 1:1 연동 ID 결정 (꼬깔 번호는 당일 참가자 전용이므로 전체 회원에는 저장하지 않음)
-    let targetMasterId = masterMemberId;
-    if (!targetMasterId) {
+    const currentPlayers = playersRef.current;
+    const currentMasterMembers = masterMembersRef.current;
+
+    // 전체 회원(masterMembers)과의 1:1 연동 ID 결정 (로그인 시에만 전체 회원에 자동 등록/연동)
+    let targetMasterId = isLoggedIn ? masterMemberId : undefined;
+    if (isLoggedIn && !targetMasterId) {
       // 기존 전체 회원 중 이름, 성별, 급수가 모두 일치하는 기존 회원 탐색
-      const matchingMaster = masterMembers.find(
+      const matchingMaster = currentMasterMembers.find(
         (m) =>
           m.name.trim().toLowerCase() === trimmed.toLowerCase() &&
           m.gender === playerGender &&
@@ -265,13 +326,14 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           tier: playerTier,
           registeredAt: Date.now(),
         };
-        const updated = [...masterMembers, newMember].sort((a, b) => {
+        const updated = [...currentMasterMembers, newMember].sort((a, b) => {
           const nameDiff = a.name.localeCompare(b.name, 'ko');
           if (nameDiff !== 0) return nameDiff;
           const genderDiff = a.gender.localeCompare(b.gender);
           if (genderDiff !== 0) return genderDiff;
           return a.tier.localeCompare(b.tier);
         });
+        masterMembersRef.current = updated;
         handleUpdateMasterMembers(updated);
       }
     }
@@ -281,11 +343,11 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       trimmed,
       playerTier,
       archivedPlayers,
-      players,
+      currentPlayers,
       playerGender
     );
 
-    const attendedExisting = players.filter((p) => !p.attendancePending);
+    const attendedExisting = currentPlayers.filter((p) => !p.attendancePending);
     const maxAttendedRegTime = attendedExisting.reduce(
       (maxT, p) => Math.max(maxT, p.registeredAt ?? p.createdAt ?? 0),
       0
@@ -311,7 +373,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     if (matchingArchived) {
       const validPartnerId =
         matchingArchived.partnerId &&
-        players.some((p) => p.id === matchingArchived.partnerId)
+        currentPlayers.some((p) => p.id === matchingArchived.partnerId)
           ? matchingArchived.partnerId
           : undefined;
       const hasPriorGames = (matchingArchived.gamesPlayed || 0) > 0;
@@ -332,6 +394,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         registeredAt: hasPriorGames
           ? matchingArchived.registeredAt ?? matchingArchived.createdAt ?? now
           : now,
+        waitingSince: hasPriorGames ? now : undefined,
         registeredBeforeFirstAssign: wasBeforeFirstAssign,
         firstFourAssignedAt: firstFourStartedAt ?? undefined,
         initialAssignedOffset: hasPriorGames
@@ -341,10 +404,9 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
             : Math.max(matchingArchived.initialAssignedOffset ?? 0, lateOffset),
       };
       if (hasPriorGames) {
-        setRestoredNotice(
+        showRestoredNotice(
           `'${newPlayer.name}' (${TIER_LABELS[newPlayer.tier]?.short || newPlayer.tier}) 선수의 이전 배정/진행 기록(${newPlayer.gamesPlayed}경기)이 정상 적용되었습니다.`
         );
-        setTimeout(() => setRestoredNotice(null), 4500);
       }
     } else {
       newPlayer = {
@@ -372,7 +434,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       };
     }
 
-    const pendingExisting = players.filter((p) => p.attendancePending);
+    const pendingExisting = currentPlayers.filter((p) => p.attendancePending);
     const orderedWithNew = [...attendedExisting, newPlayer, ...pendingExisting].map((p) => {
       if (newPlayer.partnerId && p.id === newPlayer.partnerId && !p.partnerId) {
         return { ...p, partnerId: newPlayer.id };
@@ -385,6 +447,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       activeMatches,
       queuedMatches
     );
+    playersRef.current = nextPlayers;
     onUpdatePlayers(nextPlayers);
 
     const shouldFocusNameInput =
@@ -426,6 +489,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       let hasMasterChanges = false;
       let addedCount = 0;
       let updatedConeCount = 0;
+      const updatedConeNames: string[] = [];
       const skippedDuplicates: string[] = [];
       const restoredNames: string[] = [];
       const baseNow = Date.now();
@@ -442,8 +506,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
             : undefined;
 
         // 1. 전체 회원(masterMembers)과의 1:1 연동 ID 결정 (신규 회원이면 전체회원관리에 신규 등록)
-        let targetMasterId = entry.masterMemberId;
-        if (!targetMasterId || !workingMasterMembers.some((m) => m.id === targetMasterId)) {
+        let targetMasterId = isLoggedIn ? entry.masterMemberId : undefined;
+        if (isLoggedIn && (!targetMasterId || !workingMasterMembers.some((m) => m.id === targetMasterId))) {
           const matchingMaster = workingMasterMembers.find(
             (m) =>
               m.name.trim().toLowerCase() === trimmed.toLowerCase() &&
@@ -528,6 +592,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
               coneNumber: finalCone,
             };
             updatedConeCount++;
+            updatedConeNames.push(`${trimmed}(${finalCone})`);
           } else {
             skippedDuplicates.push(trimmed);
           }
@@ -595,6 +660,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
             registeredAt: hasPriorGames
               ? matchingArchived.registeredAt ?? matchingArchived.createdAt ?? itemNow
               : itemNow,
+            waitingSince: !isPendingEntry && hasPriorGames ? itemNow : undefined,
             registeredBeforeFirstAssign: isPendingEntry ? undefined : wasBeforeFirstAssign,
             firstFourAssignedAt: isPendingEntry ? undefined : (firstFourStartedAt ?? undefined),
             initialAssignedOffset: isPendingEntry
@@ -662,7 +728,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         addedCount++;
       });
 
-      if (hasMasterChanges) {
+      if (isLoggedIn && hasMasterChanges) {
         const sortedMasters = [...workingMasterMembers].sort((a, b) => {
           const nameDiff = a.name.localeCompare(b.name, 'ko');
           if (nameDiff !== 0) return nameDiff;
@@ -688,9 +754,11 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         addedCount,
         skippedDuplicates,
         restoredNames,
+        updatedConeCount,
+        updatedConeNames,
       };
     },
-    [activeMatches, archivedPlayers, handleUpdateMasterMembers, onUpdatePlayers, queuedMatches]
+    [activeMatches, archivedPlayers, handleUpdateMasterMembers, isLoggedIn, onUpdatePlayers, queuedMatches]
   );
 
   // Add Single Player Form Submit
@@ -702,38 +770,64 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       return;
     }
 
+    // 참가자 이름 입력칸에 '테스트' 또는 'test'(대소문자 무관)를 입력하면 24명 테스트 선수 생성 기능 실행
+    const normalizedLower = trimmed.toLowerCase();
+    if ((normalizedLower === '테스트' || normalizedLower === 'test') && onGenerateTestPlayers) {
+      soundEffects.playRacketHit();
+      setName('');
+      setGender(null);
+      setTier(null);
+      setFormNotice(null);
+      newPlayerNameInputRef.current?.blur();
+      setShowTestConfirmModal(true);
+      return;
+    }
+
     // 성별 또는 급수가 선택되지 않은 상태에서 이름만 써서 추가 시도한 경우
     if (!gender || !tier) {
-      const matched = searchMasterMembersBySpelling(trimmed, masterMembers);
+      if (isLoggedIn) {
+        const rawMatched = searchMasterMembersBySpelling(trimmed, masterMembersRef.current);
+        const filteredMatched = rawMatched.filter(
+          (m) => (!gender || m.gender === gender) && (!tier || m.tier === tier)
+        );
+        const matched = filteredMatched.length > 0 ? filteredMatched : rawMatched;
 
-      if (matched.length > 0) {
-        // 전체 회원에서 같은 철자의 회원을 찾은 경우 -> 선택 모달 오픈
-        soundEffects.playWhistle();
-        setSelectSearchName(trimmed);
-        setSelectMatchedMembers(matched);
-        setShowMemberSelectModal(true);
-        return;
-      } else {
-        // 전체 회원에 같은 철자의 선수가 없는 경우 -> 알림 띄우고 추가 방지
-        showAlert('성별과 급수를 선택해 주세요');
-        return;
+        if (matched.length > 0) {
+          // 전체 회원에서 같은 철자의 회원을 찾은 경우 -> 선택 모달 오픈
+          soundEffects.playWhistle();
+          setSelectSearchName(trimmed);
+          setSelectMatchedMembers(matched);
+          setShowMemberSelectModal(true);
+          return;
+        }
       }
+      // 비로그인 상태이거나 전체 회원에 같은 철자의 선수가 없는 경우 -> 알림 띄우고 추가 방지
+      showAlert('성별과 급수를 선택해 주세요');
+      return;
     }
 
     // 성별과 급수가 모두 선택된 경우: 당일 참가자 중 이름, 성별, 급수가 모두 동일한 선수만 중복으로 차단
-    const exactAlreadyInToday = players.some(
+    const exactAlreadyPlayer = playersRef.current.find(
       (p) =>
         p.name.trim().toLowerCase() === trimmed.toLowerCase() &&
         p.gender === gender &&
         p.tier === tier
     );
 
-    if (exactAlreadyInToday) {
-      showAlert(
-        `'${trimmed}' (${gender === 'M' ? '남성' : '여성'}, ${
-          TIER_LABELS[tier]?.short || tier
-        }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
-      );
+    if (exactAlreadyPlayer) {
+      if (exactAlreadyPlayer.attendancePending) {
+        showAlert(
+          `'${trimmed}' (${gender === 'M' ? '남성' : '여성'}, ${
+            TIER_LABELS[tier]?.short || tier
+          }) 선수는 이미 미출석 대기 상태로 등록되어 있습니다. 명단에서 [출석] 버튼을 눌러 주세요.`
+        );
+      } else {
+        showAlert(
+          `'${trimmed}' (${gender === 'M' ? '남성' : '여성'}, ${
+            TIER_LABELS[tier]?.short || tier
+          }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
+        );
+      }
       return;
     }
 
@@ -788,47 +882,92 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
   // Toggle Player Active
   const handleToggleActive = (id: string) => {
     soundEffects.playScorePoint();
-    onUpdatePlayers(
-      players.map((p) => (p.id === id ? { ...p, isActive: !p.isActive } : p))
+    const nextPlayers = playersRef.current.map((p) =>
+      p.id === id ? { ...p, isActive: !p.isActive } : p
     );
+    playersRef.current = nextPlayers;
+    onUpdatePlayers(nextPlayers);
   };
 
-  // Delete Player (참가자 삭제 시에도 대진기록에서 사라지지 않도록 아카이브에 영구 보관)
+  // Delete Player (참가자 삭제 시에도 대진기록에서 사라지지 않도록 아카이브에 영구 보관 + 대기열 정리)
   const handleDeletePlayer = (id: string) => {
-    const target = players.find((p) => p.id === id);
-    if (target) {
-      if (onArchivePlayer) {
-        onArchivePlayer(target);
-      } else {
-        const updated = mergePlayersIntoArchive([target], archivedPlayers);
-        saveArchivedPlayersToStorage(updated);
-      }
-    }
-    const remainingPlayers = players
-      .filter((p) => p.id !== id)
-      .map((p) => (p.partnerId === id ? { ...p, partnerId: undefined } : p));
-    onUpdatePlayers(
-      recalculateRelativeLateOffsets(remainingPlayers, activeMatches, queuedMatches)
+    const currentList = playersRef.current;
+    const target = currentList.find((p) => p.id === id);
+    if (!target) return;
+
+    // 현재 코트에서 진행 중인 경기의 선수는 삭제 차단 (코트현황 무결성 보장)
+    const ongoingCourtMatch = activeMatchesRef.current.find(
+      (m) =>
+        m.status !== 'completed' &&
+        (m.teamA.player1Id === id ||
+          m.teamA.player2Id === id ||
+          m.teamB.player1Id === id ||
+          m.teamB.player2Id === id)
     );
+    if (ongoingCourtMatch) {
+      const courtLabel = ongoingCourtMatch.courtName || `제 ${ongoingCourtMatch.courtNumber}코트`;
+      showAlert(
+        `'${target.name}' 선수는 현재 ${courtLabel}에서 경기 중입니다.\n경기를 완료하거나 코트에서 선수를 교체한 뒤 삭제해 주세요.`
+      );
+      return;
+    }
+
+    if (onArchivePlayer) {
+      onArchivePlayer(target);
+    } else {
+      const updated = mergePlayersIntoArchive([target], archivedPlayers);
+      saveArchivedPlayersToStorage(updated);
+    }
+
+    const removedQueuedCount = onDeletePlayerCleanup ? onDeletePlayerCleanup(id) : 0;
+    const remainingQueuedMatches = queuedMatchesRef.current.filter(
+      (m) =>
+        m.teamA.player1Id !== id &&
+        m.teamA.player2Id !== id &&
+        m.teamB.player1Id !== id &&
+        m.teamB.player2Id !== id
+    );
+
+    const remainingPlayers = currentList
+      .filter((p) => p.id !== id)
+      .map((p) =>
+        p.partnerId === id
+          ? { ...p, partnerId: undefined, partnerColorId: undefined }
+          : p
+      );
+    const nextPlayers = recalculateRelativeLateOffsets(
+      remainingPlayers,
+      activeMatchesRef.current,
+      remainingQueuedMatches
+    );
+    playersRef.current = nextPlayers;
+    onUpdatePlayers(nextPlayers);
+
+    if (removedQueuedCount > 0) {
+      showRestoredNotice(
+        `'${target.name}' 선수가 삭제되어 대기열 ${removedQueuedCount}경기가 함께 정리되었습니다.`
+      );
+    }
   };
 
-  // Update Player Tier (급수 변경 시, 전체 회원 관리와 1:1 동기화하여 해당 회원의 급수도 변경)
+  // Update Player Tier (급수 변경 시, 전체 회원 관리 및 모든 메뉴와 1:1 동기화)
   const handleUpdateTier = (id: string, newTier: Tier) => {
     soundEffects.playScorePoint();
-    const targetPlayer = players.find((p) => p.id === id);
+    const currentList = playersRef.current;
+    const targetPlayer = currentList.find((p) => p.id === id);
     if (!targetPlayer) return;
 
     let updatedPlayer: Player = { ...targetPlayer, tier: newTier };
 
     const isInActiveOrQueuedMatch =
-      activeMatches.some(
+      activeMatchesRef.current.some(
         (m) =>
           m.teamA.player1Id === id ||
           m.teamA.player2Id === id ||
           m.teamB.player1Id === id ||
           m.teamB.player2Id === id
       ) ||
-      queuedMatches.some(
+      queuedMatchesRef.current.some(
         (m) =>
           m.teamA.player1Id === id ||
           m.teamA.player2Id === id ||
@@ -841,97 +980,203 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         targetPlayer.name,
         newTier,
         archivedPlayers,
-        players.filter((x) => x.id !== id),
+        currentList.filter((x) => x.id !== id),
         targetPlayer.gender
       );
       if (matchingArchived && (matchingArchived.gamesPlayed ?? 0) > 0) {
-        setRestoredNotice(
+        showRestoredNotice(
           `'${targetPlayer.name}' (${TIER_LABELS[newTier]?.short || newTier}) 선수의 이전 배정/진행 기록(${matchingArchived.gamesPlayed}경기)이 정상 적용되었습니다.`
         );
-        setTimeout(() => setRestoredNotice(null), 4500);
         const nextId = isInActiveOrQueuedMatch ? targetPlayer.id : matchingArchived.id;
+        const validArchivedPartnerId =
+          matchingArchived.partnerId &&
+          currentList.some(
+            (x) =>
+              x.id === matchingArchived.partnerId &&
+              (!x.partnerId || x.partnerId === matchingArchived.id)
+          )
+            ? matchingArchived.partnerId
+            : undefined;
         updatedPlayer = {
           ...matchingArchived,
           id: nextId,
           name: targetPlayer.name,
           gender: targetPlayer.gender,
           tier: newTier,
+          coneNumber: targetPlayer.coneNumber ?? matchingArchived.coneNumber,
           isActive: targetPlayer.isActive,
+          attendancePending: targetPlayer.attendancePending,
+          shuttlecockSubmitted: targetPlayer.shuttlecockSubmitted,
+          specialStatus: targetPlayer.specialStatus,
+          lastMatchInitialGamesPlayed: targetPlayer.lastMatchInitialGamesPlayed,
           isTest: targetPlayer.isTest,
           masterMemberId: targetPlayer.masterMemberId,
-          partnerId: targetPlayer.partnerId ?? matchingArchived.partnerId,
+          partnerId: targetPlayer.partnerId ?? validArchivedPartnerId,
+          partnerColorId:
+            targetPlayer.partnerId
+              ? targetPlayer.partnerColorId
+              : validArchivedPartnerId
+              ? matchingArchived.partnerColorId
+              : undefined,
+          waitingSince:
+            targetPlayer.waitingSince ??
+            targetPlayer.registeredAt ??
+            targetPlayer.createdAt,
         };
       }
     }
 
-    const updatedPlayers = players.map((p) => {
+    const updatedPlayers = currentList.map((p) => {
       if (p.id === id) return updatedPlayer;
       if (p.partnerId === id && updatedPlayer.id !== id) {
-        return { ...p, partnerId: updatedPlayer.id };
+        return {
+          ...p,
+          partnerId: updatedPlayer.id,
+          partnerColorId: p.partnerColorId ?? updatedPlayer.partnerColorId,
+        };
+      }
+      if (
+        updatedPlayer.partnerId &&
+        p.id === updatedPlayer.partnerId &&
+        !p.partnerId
+      ) {
+        return {
+          ...p,
+          partnerId: updatedPlayer.id,
+          partnerColorId: updatedPlayer.partnerColorId ?? p.partnerColorId,
+        };
       }
       return p;
     });
+    playersRef.current = updatedPlayers;
     onUpdatePlayers(updatedPlayers);
+    if (onArchivePlayer) {
+      onArchivePlayer(updatedPlayer);
+    }
 
-    // 전체 회원 관리(masterMembers)에 등록된 해당 선수의 급수도 즉시 1:1 동기화 (신규 생성 X, 테스트 선수는 제외)
-    if (!isTestPlayer(targetPlayer)) {
-      let oldMemberForSync: MasterMember | undefined;
-      let newMemberForSync: MasterMember | undefined;
-      const updatedMasterList = masterMembers.map((m) => {
-        const isTarget =
+    // 전체 회원 관리(로그인 시) 및 모든 메뉴(코트현황, 게임목록, 대진기록, 보관선수, 운동기록)에 즉시 1:1 동기화
+    let oldMemberForSync: MasterMember | undefined;
+    let newMemberForSync: MasterMember | undefined;
+
+    if (!isTestPlayer(targetPlayer) && isLoggedIn) {
+      const currentMasters = masterMembersRef.current;
+      const targetMaster = currentMasters.find(
+        (m) =>
           (targetPlayer.masterMemberId && m.id === targetPlayer.masterMemberId) ||
           (!targetPlayer.masterMemberId &&
             m.name.trim().toLowerCase() === targetPlayer.name.trim().toLowerCase() &&
             m.gender === targetPlayer.gender &&
-            m.tier === targetPlayer.tier);
-        if (isTarget) {
-          oldMemberForSync = m;
-          newMemberForSync = { ...m, tier: newTier };
-          return newMemberForSync;
+            m.tier === targetPlayer.tier)
+      );
+      if (targetMaster) {
+        oldMemberForSync = targetMaster;
+        newMemberForSync = { ...targetMaster, tier: newTier };
+        const hasConflict = currentMasters.some(
+          (m) =>
+            m.id !== targetMaster.id &&
+            m.name.trim().toLowerCase() === newMemberForSync!.name.trim().toLowerCase() &&
+            m.gender === newMemberForSync!.gender &&
+            m.tier === newMemberForSync!.tier
+        );
+        if (!hasConflict) {
+          const updatedMasterList = currentMasters
+            .map((m) => (m.id === targetMaster.id ? newMemberForSync! : m))
+            .sort((a, b) => {
+              const nameDiff = a.name.localeCompare(b.name, 'ko');
+              if (nameDiff !== 0) return nameDiff;
+              const genderDiff = a.gender.localeCompare(b.gender);
+              if (genderDiff !== 0) return genderDiff;
+              return a.tier.localeCompare(b.tier);
+            });
+          handleUpdateMasterMembers(updatedMasterList);
         }
-        return m;
-      });
-      handleUpdateMasterMembers(updatedMasterList);
-      if (onSyncMemberEdit && oldMemberForSync && newMemberForSync) {
-        onSyncMemberEdit(oldMemberForSync, newMemberForSync);
       }
+    }
+
+    if (onSyncMemberEdit) {
+      const fallbackOld: MasterMember = oldMemberForSync ?? {
+        id: targetPlayer.masterMemberId || `player_${targetPlayer.id}`,
+        name: targetPlayer.name,
+        gender: targetPlayer.gender,
+        tier: targetPlayer.tier,
+        registeredAt: targetPlayer.createdAt,
+      };
+      const fallbackNew: MasterMember = newMemberForSync ?? {
+        ...fallbackOld,
+        tier: newTier,
+      };
+      onSyncMemberEdit(fallbackOld, fallbackNew, updatedPlayer.id);
     }
   };
 
-  // Toggle Player Gender on Double-Click (더블 클릭 시 성별 변경: 남 ↔ 여, 전체회원관리와 1:1 동기화)
+  // Toggle Player Gender on Double-Click (더블 클릭 시 성별 변경: 남 ↔ 여, 전체회원관리 및 모든 메뉴와 1:1 동기화)
   const handleToggleGender = (id: string) => {
     soundEffects.playRacketHit();
-    const targetPlayer = players.find((p) => p.id === id);
+    const currentList = playersRef.current;
+    const targetPlayer = currentList.find((p) => p.id === id);
     if (!targetPlayer) return;
     const newGender: Gender = targetPlayer.gender === 'M' ? 'F' : 'M';
 
-    const updatedPlayers = players.map((p) =>
-      p.id === id ? { ...p, gender: newGender } : p
-    );
+    const updatedPlayer: Player = { ...targetPlayer, gender: newGender };
+    const updatedPlayers = currentList.map((p) => (p.id === id ? updatedPlayer : p));
+    playersRef.current = updatedPlayers;
     onUpdatePlayers(updatedPlayers);
+    if (onArchivePlayer) {
+      onArchivePlayer(updatedPlayer);
+    }
 
-    // 전체 회원 관리(masterMembers)에 등록된 해당 선수의 성별도 즉시 1:1 동기화 (신규 생성 X, 테스트 선수는 제외)
-    if (!isTestPlayer(targetPlayer)) {
-      let oldMemberForSync: MasterMember | undefined;
-      let newMemberForSync: MasterMember | undefined;
-      const updatedMasterList = masterMembers.map((m) => {
-        const isTarget =
+    // 전체 회원 관리(로그인 시) 및 모든 메뉴(코트현황, 게임목록, 대진기록, 보관선수, 운동기록)에 즉시 1:1 동기화
+    let oldMemberForSync: MasterMember | undefined;
+    let newMemberForSync: MasterMember | undefined;
+
+    if (!isTestPlayer(targetPlayer) && isLoggedIn) {
+      const currentMasters = masterMembersRef.current;
+      const targetMaster = currentMasters.find(
+        (m) =>
           (targetPlayer.masterMemberId && m.id === targetPlayer.masterMemberId) ||
           (!targetPlayer.masterMemberId &&
             m.name.trim().toLowerCase() === targetPlayer.name.trim().toLowerCase() &&
             m.gender === targetPlayer.gender &&
-            m.tier === targetPlayer.tier);
-        if (isTarget) {
-          oldMemberForSync = m;
-          newMemberForSync = { ...m, gender: newGender };
-          return newMemberForSync;
+            m.tier === targetPlayer.tier)
+      );
+      if (targetMaster) {
+        oldMemberForSync = targetMaster;
+        newMemberForSync = { ...targetMaster, gender: newGender };
+        const hasConflict = currentMasters.some(
+          (m) =>
+            m.id !== targetMaster.id &&
+            m.name.trim().toLowerCase() === newMemberForSync!.name.trim().toLowerCase() &&
+            m.gender === newMemberForSync!.gender &&
+            m.tier === newMemberForSync!.tier
+        );
+        if (!hasConflict) {
+          const updatedMasterList = currentMasters
+            .map((m) => (m.id === targetMaster.id ? newMemberForSync! : m))
+            .sort((a, b) => {
+              const nameDiff = a.name.localeCompare(b.name, 'ko');
+              if (nameDiff !== 0) return nameDiff;
+              const genderDiff = a.gender.localeCompare(b.gender);
+              if (genderDiff !== 0) return genderDiff;
+              return a.tier.localeCompare(b.tier);
+            });
+          handleUpdateMasterMembers(updatedMasterList);
         }
-        return m;
-      });
-      handleUpdateMasterMembers(updatedMasterList);
-      if (onSyncMemberEdit && oldMemberForSync && newMemberForSync) {
-        onSyncMemberEdit(oldMemberForSync, newMemberForSync);
       }
+    }
+
+    if (onSyncMemberEdit) {
+      const fallbackOld: MasterMember = oldMemberForSync ?? {
+        id: targetPlayer.masterMemberId || `player_${targetPlayer.id}`,
+        name: targetPlayer.name,
+        gender: targetPlayer.gender,
+        tier: targetPlayer.tier,
+        registeredAt: targetPlayer.createdAt,
+      };
+      const fallbackNew: MasterMember = newMemberForSync ?? {
+        ...fallbackOld,
+        gender: newGender,
+      };
+      onSyncMemberEdit(fallbackOld, fallbackNew, updatedPlayer.id);
     }
   };
 
@@ -1104,7 +1349,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     }
     soundEffects.playRacketHit();
 
-    const targetPlayer = players.find((p) => p.id === id);
+    const currentList = playersRef.current;
+    const targetPlayer = currentList.find((p) => p.id === id);
     if (!targetPlayer) {
       setEditingPlayerId(null);
       return;
@@ -1116,14 +1362,14 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     let updatedPlayer: Player = { ...targetPlayer, name: trimmed, coneNumber: finalCone };
 
     const isInActiveOrQueuedMatch =
-      activeMatches.some(
+      activeMatchesRef.current.some(
         (m) =>
           m.teamA.player1Id === id ||
           m.teamA.player2Id === id ||
           m.teamB.player1Id === id ||
           m.teamB.player2Id === id
       ) ||
-      queuedMatches.some(
+      queuedMatchesRef.current.some(
         (m) =>
           m.teamA.player1Id === id ||
           m.teamA.player2Id === id ||
@@ -1136,15 +1382,23 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         trimmed,
         targetPlayer.tier,
         archivedPlayers,
-        players.filter((x) => x.id !== id),
+        currentList.filter((x) => x.id !== id),
         targetPlayer.gender
       );
       if (matchingArchived && (matchingArchived.gamesPlayed ?? 0) > 0) {
-        setRestoredNotice(
+        showRestoredNotice(
           `'${trimmed}' (${TIER_LABELS[targetPlayer.tier]?.short || targetPlayer.tier}) 선수의 이전 배정/진행 기록(${matchingArchived.gamesPlayed}경기)이 정상 적용되었습니다.`
         );
-        setTimeout(() => setRestoredNotice(null), 4500);
         const nextId = isInActiveOrQueuedMatch ? targetPlayer.id : matchingArchived.id;
+        const validArchivedPartnerId =
+          matchingArchived.partnerId &&
+          currentList.some(
+            (x) =>
+              x.id === matchingArchived.partnerId &&
+              (!x.partnerId || x.partnerId === matchingArchived.id)
+          )
+            ? matchingArchived.partnerId
+            : undefined;
         updatedPlayer = {
           ...matchingArchived,
           // 코트 현황이나 대기열에 이미 배정된 선수인 경우 기존 ID를 유지하여 모든 메뉴에서 끊김 없이 연동
@@ -1154,56 +1408,115 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           tier: targetPlayer.tier,
           coneNumber: finalCone,
           isActive: targetPlayer.isActive,
+          attendancePending: targetPlayer.attendancePending,
+          shuttlecockSubmitted: targetPlayer.shuttlecockSubmitted,
+          specialStatus: targetPlayer.specialStatus,
+          lastMatchInitialGamesPlayed: targetPlayer.lastMatchInitialGamesPlayed,
           isTest: targetPlayer.isTest,
           masterMemberId: targetPlayer.masterMemberId,
-          partnerId: targetPlayer.partnerId ?? matchingArchived.partnerId,
+          partnerId: targetPlayer.partnerId ?? validArchivedPartnerId,
+          partnerColorId:
+            targetPlayer.partnerId
+              ? targetPlayer.partnerColorId
+              : validArchivedPartnerId
+              ? matchingArchived.partnerColorId
+              : undefined,
+          waitingSince:
+            targetPlayer.waitingSince ??
+            targetPlayer.registeredAt ??
+            targetPlayer.createdAt,
         };
       }
     }
 
-    const updatedPlayers = players.map((p) => {
+    const updatedPlayers = currentList.map((p) => {
       if (p.id === id) return updatedPlayer;
       if (p.partnerId === id && updatedPlayer.id !== id) {
-        return { ...p, partnerId: updatedPlayer.id };
+        return {
+          ...p,
+          partnerId: updatedPlayer.id,
+          partnerColorId: p.partnerColorId ?? updatedPlayer.partnerColorId,
+        };
+      }
+      if (
+        updatedPlayer.partnerId &&
+        p.id === updatedPlayer.partnerId &&
+        !p.partnerId
+      ) {
+        return {
+          ...p,
+          partnerId: updatedPlayer.id,
+          partnerColorId: updatedPlayer.partnerColorId ?? p.partnerColorId,
+        };
       }
       return p;
     });
+    playersRef.current = updatedPlayers;
     onUpdatePlayers(updatedPlayers);
     if (onArchivePlayer) {
       onArchivePlayer(updatedPlayer);
     }
 
-    // 전체 회원 관리(masterMembers)에 등록된 해당 선수의 이름도 즉시 1:1 동기화 (꼬깔 번호는 당일 참가자 전용이므로 제외, 테스트 선수는 제외)
-    if (!isTestPlayer(targetPlayer)) {
-      let oldMemberForSync: MasterMember | undefined;
-      let newMemberForSync: MasterMember | undefined;
-      const updatedMasterList = masterMembers.map((m) => {
-        const isTarget =
+    // 전체 회원 관리(로그인 시) 및 모든 메뉴(코트현황, 게임목록, 대진기록, 보관선수, 운동기록)에 즉시 1:1 동기화
+    let oldMemberForSync: MasterMember | undefined;
+    let newMemberForSync: MasterMember | undefined;
+
+    if (!isTestPlayer(targetPlayer) && isLoggedIn) {
+      const currentMasters = masterMembersRef.current;
+      const targetMaster = currentMasters.find(
+        (m) =>
           (targetPlayer.masterMemberId && m.id === targetPlayer.masterMemberId) ||
           (!targetPlayer.masterMemberId &&
             m.name.trim().toLowerCase() === targetPlayer.name.trim().toLowerCase() &&
             m.gender === targetPlayer.gender &&
-            m.tier === targetPlayer.tier);
-        if (isTarget) {
-          oldMemberForSync = m;
-          newMemberForSync = { ...m, name: trimmed };
-          return newMemberForSync;
+            m.tier === targetPlayer.tier)
+      );
+      if (targetMaster) {
+        oldMemberForSync = targetMaster;
+        newMemberForSync = { ...targetMaster, name: trimmed };
+        const hasConflict = currentMasters.some(
+          (m) =>
+            m.id !== targetMaster.id &&
+            m.name.trim().toLowerCase() === newMemberForSync!.name.trim().toLowerCase() &&
+            m.gender === newMemberForSync!.gender &&
+            m.tier === newMemberForSync!.tier
+        );
+        if (!hasConflict) {
+          const updatedMasterList = currentMasters
+            .map((m) => (m.id === targetMaster.id ? newMemberForSync! : m))
+            .sort((a, b) => {
+              const nameDiff = a.name.localeCompare(b.name, 'ko');
+              if (nameDiff !== 0) return nameDiff;
+              const genderDiff = a.gender.localeCompare(b.gender);
+              if (genderDiff !== 0) return genderDiff;
+              return a.tier.localeCompare(b.tier);
+            });
+          handleUpdateMasterMembers(updatedMasterList);
         }
-        return m;
-      });
-      handleUpdateMasterMembers(updatedMasterList);
-      if (onSyncMemberEdit && oldMemberForSync && newMemberForSync) {
-        onSyncMemberEdit(oldMemberForSync, newMemberForSync);
       }
+    }
+
+    if (onSyncMemberEdit) {
+      const fallbackOld: MasterMember = oldMemberForSync ?? {
+        id: targetPlayer.masterMemberId || `player_${targetPlayer.id}`,
+        name: targetPlayer.name,
+        gender: targetPlayer.gender,
+        tier: targetPlayer.tier,
+        registeredAt: targetPlayer.createdAt,
+      };
+      const fallbackNew: MasterMember = newMemberForSync ?? {
+        ...fallbackOld,
+        name: trimmed,
+      };
+      onSyncMemberEdit(fallbackOld, fallbackNew, updatedPlayer.id, finalCone ?? null);
     }
 
     setEditingPlayerId(null);
   };
 
-  // Drag and drop reordering (PC 마우스 드래그 + 모바일 드래그 핸들 및 길게터치 드래그 순서 변경 지원)
+  // Drag and drop reordering (PC 마우스 드래그 + 모바일 길게터치 드래그 순서 변경 지원)
   const [draggedPlayerId, setDraggedPlayerId] = useState<string | null>(null);
   const [dragOverPlayerId, setDragOverPlayerId] = useState<string | null>(null);
-  const [dragHandleActivePlayerId, setDragHandleActivePlayerId] = useState<string | null>(null);
 
   const playersRef = useRef(players);
   playersRef.current = players;
@@ -1215,7 +1528,6 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
   onUpdatePlayersRef.current = onUpdatePlayers;
 
   const touchPendingIdRef = useRef<string | null>(null);
-  const touchFromHandleRef = useRef<boolean>(false);
   const touchStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const touchLongPressTimerRef = useRef<number | null>(null);
   const touchDragActiveIdRef = useRef<string | null>(null);
@@ -1261,6 +1573,11 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     const targetIndex = currentList.findIndex((p) => p.id === targetId);
     if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return false;
 
+    // 출석 완료 선수 그룹과 미출석 대기 선수 그룹 간 경계를 넘지 않도록 보호
+    if (Boolean(currentList[sourceIndex].attendancePending) !== Boolean(currentList[targetIndex].attendancePending)) {
+      return false;
+    }
+
     const updated = [...currentList];
     const [movedPlayer] = updated.splice(sourceIndex, 1);
     updated.splice(targetIndex, 0, movedPlayer);
@@ -1286,7 +1603,6 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     didTouchReorderRef.current = false;
     suppressClickAfterDragRef.current = true;
     document.body.dataset.cardReorderDragging = 'true';
-    setDragHandleActivePlayerId(playerId);
     setDraggedPlayerId(playerId);
     setDragOverPlayerId(playerId);
     if (navigator.vibrate) {
@@ -1297,13 +1613,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
 
   const handleCardTouchStart = (
     e: React.TouchEvent<HTMLDivElement>,
-    playerId: string,
-    fromHandle: boolean
+    playerId: string
   ) => {
     if (editingPlayerId || editingRankId || searchQuery) return;
     if (e.touches.length !== 1) return;
     const target = e.target as HTMLElement;
-    if (!fromHandle && target.closest('input, select')) return;
+    if (target.closest('input, select, textarea')) return;
 
     const touch = e.touches[0];
     touchStartPosRef.current = { x: touch.clientX, y: touch.clientY };
@@ -1313,13 +1628,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       touchLongPressTimerRef.current = null;
     }
 
-    if (fromHandle) {
-      activateTouchOrLongPressDrag(playerId);
-      return;
-    }
-
     touchPendingIdRef.current = playerId;
-    touchFromHandleRef.current = false;
     touchLongPressTimerRef.current = window.setTimeout(() => {
       if (touchPendingIdRef.current === playerId) {
         activateTouchOrLongPressDrag(playerId);
@@ -1329,35 +1638,34 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
 
   const handleCardMouseDown = (
     e: React.MouseEvent<HTMLDivElement>,
-    playerId: string,
-    fromHandle: boolean
+    playerId: string
   ) => {
     if (e.button !== 0 || editingPlayerId || editingRankId || searchQuery) return;
     const target = e.target as HTMLElement;
-    if (!fromHandle && target.closest('input, select')) return;
+    if (target.closest('input, select, textarea')) return;
+    if (target.closest('button') && !target.closest('[data-rank-btn="true"]')) return;
 
-    if (fromHandle) {
-      setDragHandleActivePlayerId(playerId);
-    }
     touchPendingIdRef.current = playerId;
-    touchFromHandleRef.current = fromHandle;
     touchStartPosRef.current = { x: e.clientX, y: e.clientY };
 
     if (touchLongPressTimerRef.current) {
       window.clearTimeout(touchLongPressTimerRef.current);
       touchLongPressTimerRef.current = null;
     }
-    if (!fromHandle) {
-      touchLongPressTimerRef.current = window.setTimeout(() => {
-        if (touchPendingIdRef.current === playerId) {
-          activateTouchOrLongPressDrag(playerId);
-        }
-      }, 220);
-    }
+    touchLongPressTimerRef.current = window.setTimeout(() => {
+      if (touchPendingIdRef.current === playerId) {
+        activateTouchOrLongPressDrag(playerId);
+      }
+    }, 220);
   };
 
   useEffect(() => {
-    const handlePointerMoveCoord = (clientX: number, clientY: number, preventDefaultFn?: () => void) => {
+    const handlePointerMoveCoord = (
+      clientX: number,
+      clientY: number,
+      isMouse: boolean,
+      preventDefaultFn?: () => void
+    ) => {
       if (touchDragActiveIdRef.current) {
         if (preventDefaultFn) preventDefaultFn();
 
@@ -1393,10 +1701,10 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           clientX - touchStartPosRef.current.x,
           clientY - touchStartPosRef.current.y
         );
-        if (touchFromHandleRef.current && dist > 3) {
+        if (isMouse && dist > 6) {
           if (preventDefaultFn) preventDefaultFn();
           activateTouchOrLongPressDrag(touchPendingIdRef.current);
-        } else if (!touchFromHandleRef.current && dist > 16) {
+        } else if (!isMouse && dist > 16) {
           if (touchLongPressTimerRef.current) {
             window.clearTimeout(touchLongPressTimerRef.current);
             touchLongPressTimerRef.current = null;
@@ -1429,7 +1737,6 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         delete document.body.dataset.cardReorderDragging;
         setDraggedPlayerId(null);
         setDragOverPlayerId(null);
-        setDragHandleActivePlayerId(null);
         window.setTimeout(() => {
           suppressClickAfterDragRef.current = false;
         }, 320);
@@ -1440,14 +1747,14 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       if (!touchDragActiveIdRef.current && !touchPendingIdRef.current) return;
       if (e.touches.length !== 1) return;
       const touch = e.touches[0];
-      handlePointerMoveCoord(touch.clientX, touch.clientY, () => {
+      handlePointerMoveCoord(touch.clientX, touch.clientY, false, () => {
         if (e.cancelable) e.preventDefault();
       });
     };
 
     const onWindowMouseMove = (e: MouseEvent) => {
       if (!touchDragActiveIdRef.current && !touchPendingIdRef.current) return;
-      handlePointerMoveCoord(e.clientX, e.clientY, () => {
+      handlePointerMoveCoord(e.clientX, e.clientY, true, () => {
         e.preventDefault();
       });
     };
@@ -1464,63 +1771,72 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       window.removeEventListener('touchcancel', finishTouchOrPointerDrag);
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', finishTouchOrPointerDrag);
+      if (touchLongPressTimerRef.current) {
+        window.clearTimeout(touchLongPressTimerRef.current);
+        touchLongPressTimerRef.current = null;
+      }
+      delete document.body.dataset.cardReorderDragging;
     };
   }, [activateTouchOrLongPressDrag, executePlayerReorder, findPlayerCardIdAtPoint]);
-
-  const handleDragStart = (e: React.DragEvent<HTMLDivElement>, playerId: string) => {
-    if (touchDragActiveIdRef.current) {
-      e.preventDefault();
-      return;
-    }
-    if (dragHandleActivePlayerId !== playerId) {
-      e.preventDefault();
-      return;
-    }
-    if (touchLongPressTimerRef.current) {
-      window.clearTimeout(touchLongPressTimerRef.current);
-      touchLongPressTimerRef.current = null;
-    }
-    touchPendingIdRef.current = null;
-    e.dataTransfer.setData('text/plain', playerId);
-    e.dataTransfer.effectAllowed = 'move';
-    setDraggedPlayerId(playerId);
-  };
-
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>, playerId: string) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    if (dragOverPlayerId !== playerId) {
-      setDragOverPlayerId(playerId);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>, targetPlayerId: string) => {
-    e.preventDefault();
-    const sourcePlayerId = draggedPlayerId || e.dataTransfer.getData('text/plain');
-    if (!sourcePlayerId || sourcePlayerId === targetPlayerId) {
-      setDraggedPlayerId(null);
-      setDragOverPlayerId(null);
-      return;
-    }
-
-    if (executePlayerReorder(sourcePlayerId, targetPlayerId)) {
-      soundEffects.playRacketHit();
-    }
-
-    setDraggedPlayerId(null);
-    setDragOverPlayerId(null);
-    setDragHandleActivePlayerId(null);
-  };
-
-  const handleDragEnd = () => {
-    setDraggedPlayerId(null);
-    setDragOverPlayerId(null);
-    setDragHandleActivePlayerId(null);
-  };
 
   // Rank / Order Number Direct Editing (순서번호 직접 변경으로 이동)
   const [editingRankId, setEditingRankId] = useState<string | null>(null);
   const [tempRankValue, setTempRankValue] = useState<string>('');
+
+  const hasPlayerManagerLocalLayer = Boolean(
+    alertModalMessage !== null ||
+      attendanceReleaseConfirmPlayer !== null ||
+      statusConfirmPlayer !== null ||
+      showTestConfirmModal ||
+      editingPlayerId !== null ||
+      editingRankId !== null ||
+      searchQuery.trim().length > 0
+  );
+
+  useBackHandler(() => {
+    if (alertModalMessage !== null) {
+      setAlertModalMessage(null);
+      return true;
+    }
+    if (attendanceReleaseConfirmPlayer !== null) {
+      setAttendanceReleaseConfirmPlayer(null);
+      return true;
+    }
+    if (statusConfirmPlayer !== null) {
+      setStatusConfirmPlayer(null);
+      return true;
+    }
+    if (showTestConfirmModal) {
+      setShowTestConfirmModal(false);
+      return true;
+    }
+    if (editingPlayerId !== null) {
+      setEditingPlayerId(null);
+      return true;
+    }
+    if (editingRankId !== null) {
+      setEditingRankId(null);
+      return true;
+    }
+    if (searchQuery.trim().length > 0) {
+      setSearchQuery('');
+      return true;
+    }
+    return false;
+  }, hasPlayerManagerLocalLayer);
+
+  useEffect(() => {
+    if (!showTestConfirmModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        soundEffects.playRacketHit();
+        setShowTestConfirmModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showTestConfirmModal]);
 
   const handleStartEditRank = (playerId: string, currentRank: number) => {
     recordEditStartPosition(playerId);
@@ -1533,36 +1849,37 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     setEditingRankId(null);
     if (isNaN(targetRank)) return;
 
-    const sourceIndex = players.findIndex((p) => p.id === playerId);
+    const currentList = playersRef.current;
+    const sourceIndex = currentList.findIndex((p) => p.id === playerId);
     if (sourceIndex === -1) return;
+    if (currentList[sourceIndex].attendancePending) return;
 
-    const attendedCount = players.filter((p) => !p.attendancePending).length;
-    const maxIndex = Math.max(0, (attendedCount > 0 ? attendedCount : players.length) - 1);
+    const attendedPlayers = currentList.filter((p) => !p.attendancePending);
+    const pendingPlayers = currentList.filter((p) => p.attendancePending);
+    const attendedSourceIdx = attendedPlayers.findIndex((p) => p.id === playerId);
+    if (attendedSourceIdx === -1) return;
+
+    const maxIndex = Math.max(0, attendedPlayers.length - 1);
     const targetIndex = Math.max(0, Math.min(maxIndex, targetRank - 1));
-    if (sourceIndex === targetIndex) return;
+    if (attendedSourceIdx === targetIndex) return;
 
-    const updated = [...players];
-    const [movedPlayer] = updated.splice(sourceIndex, 1);
-    updated.splice(targetIndex, 0, movedPlayer);
-    onUpdatePlayers(
-      reconcileManualPlayerIntervention(updated, [playerId], activeMatches, queuedMatches)
+    const updatedAttended = [...attendedPlayers];
+    const [movedPlayer] = updatedAttended.splice(attendedSourceIdx, 1);
+    updatedAttended.splice(targetIndex, 0, movedPlayer);
+
+    const updated = [...updatedAttended, ...pendingPlayers];
+    const reconciled = reconcileManualPlayerIntervention(
+      updated,
+      [playerId],
+      activeMatchesRef.current,
+      queuedMatchesRef.current
     );
+    playersRef.current = reconciled;
+    onUpdatePlayers(reconciled);
     soundEffects.playRacketHit();
   };
 
-  // Reset to Sample Members
-  const handleResetSample = () => {
-    if (confirm('참가자 명단을 기본 샘플 16명으로 초기화하시겠습니까?')) {
-      onUpdatePlayers(INITIAL_SAMPLE_PLAYERS);
-    }
-  };
 
-  // Clear All
-  const handleClearAll = () => {
-    if (confirm('모든 참가자 명단을 삭제하시겠습니까?')) {
-      onUpdatePlayers([]);
-    }
-  };
 
   // 출석 버튼 클릭 처리:
   // 1) 이름 빗금 해제 및 참가 순서를 클릭한 순서(오름차순)대로 등록
@@ -1615,6 +1932,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       registeredAt: hasPriorGames
         ? targetPlayer.registeredAt ?? targetPlayer.createdAt ?? now
         : now,
+      waitingSince: now,
       registeredBeforeFirstAssign: wasBeforeFirstAssign,
       firstFourAssignedAt: firstFourStartedAt ?? undefined,
       initialAssignedOffset: hasPriorGames
@@ -1663,8 +1981,20 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     onUpdatePlayers(updatedPlayers);
 
     const updatedTarget = updatedPlayers.find((p) => p.id === targetId);
-    if (updatedTarget && onArchivePlayer) {
-      onArchivePlayer(updatedTarget);
+    if (updatedTarget) {
+      if (onArchivePlayer) {
+        onArchivePlayer(updatedTarget);
+      }
+      if (onSyncMemberEdit) {
+        const memberStub: MasterMember = {
+          id: updatedTarget.masterMemberId || `player_${updatedTarget.id}`,
+          name: updatedTarget.name,
+          gender: updatedTarget.gender,
+          tier: updatedTarget.tier,
+          registeredAt: updatedTarget.createdAt,
+        };
+        onSyncMemberEdit(memberStub, memberStub, updatedTarget.id, finalCone ?? null);
+      }
     }
 
     setPendingAttendanceConePlayer(null);
@@ -1674,15 +2004,126 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     setPendingAttendanceConePlayer(null);
   };
 
-  // Toggle shuttlecock submission (콕제출 완료/미완료)
-  const handleToggleShuttlecock = (id: string) => {
-    onUpdatePlayers(
-      players.map((p) =>
-        p.id === id
-          ? { ...p, shuttlecockSubmitted: !p.shuttlecockSubmitted }
-          : p
-      )
+  // 출석 완료 체크 클릭 시 해제 요청 (코트 진행 중 선수 보호 후 확인 모달 표시)
+  const handleRequestReleaseAttendance = (targetPlayer: Player) => {
+    if (targetPlayer.attendancePending) return;
+    const ongoingCourtMatch = activeMatchesRef.current.find(
+      (m) =>
+        m.status !== 'completed' &&
+        (m.teamA.player1Id === targetPlayer.id ||
+          m.teamA.player2Id === targetPlayer.id ||
+          m.teamB.player1Id === targetPlayer.id ||
+          m.teamB.player2Id === targetPlayer.id)
     );
+    if (ongoingCourtMatch) {
+      const courtLabel = ongoingCourtMatch.courtName || `제 ${ongoingCourtMatch.courtNumber}코트`;
+      showAlert(
+        `${targetPlayer.name} 선수는 현재 ${courtLabel}에서 경기 진행 중입니다.\n경기를 종료하거나 코트에서 선수를 교체한 뒤 출석을 해제해 주세요.`
+      );
+      return;
+    }
+    soundEffects.playRacketHit();
+    setAttendanceReleaseConfirmPlayer(targetPlayer);
+  };
+
+  // 출석 해제 확인 처리: 미출석(attendancePending: true) 전 상태로 되돌리고 대기열/모든 메뉴 동기화
+  const handleConfirmReleaseAttendance = useCallback(() => {
+    const target = attendanceReleaseConfirmPlayer;
+    if (!target) return;
+    setAttendanceReleaseConfirmPlayer(null);
+
+    const currentList = playersRef.current;
+    const latestPlayer = currentList.find((p) => p.id === target.id);
+    if (!latestPlayer || latestPlayer.attendancePending) return;
+
+    const ongoingCourtMatch = activeMatchesRef.current.find(
+      (m) =>
+        m.status !== 'completed' &&
+        (m.teamA.player1Id === latestPlayer.id ||
+          m.teamA.player2Id === latestPlayer.id ||
+          m.teamB.player1Id === latestPlayer.id ||
+          m.teamB.player2Id === latestPlayer.id)
+    );
+    if (ongoingCourtMatch) {
+      const courtLabel = ongoingCourtMatch.courtName || `제 ${ongoingCourtMatch.courtNumber}코트`;
+      showAlert(
+        `${latestPlayer.name} 선수는 현재 ${courtLabel}에서 경기 진행 중입니다.\n경기를 종료하거나 코트에서 선수를 교체한 뒤 출석을 해제해 주세요.`
+      );
+      return;
+    }
+
+    soundEffects.playScorePoint();
+
+    // 대기열에 배정된 경기가 있다면 안전하게 정리 (코트 현황/게임 목록 포함 전 메뉴 동기화)
+    const removedQueuedCount = onDeletePlayerCleanup?.(latestPlayer.id) ?? 0;
+
+    const remainingAttended = currentList.filter(
+      (p) => p.id !== latestPlayer.id && !p.attendancePending
+    );
+    const existingPending = currentList.filter(
+      (p) => p.id !== latestPlayer.id && p.attendancePending
+    );
+    const pendingPlayer: Player = {
+      ...latestPlayer,
+      attendancePending: true,
+      shuttlecockSubmitted: false,
+    };
+
+    const remainingQueuedMatches = queuedMatches.filter(
+      (m) =>
+        m.teamA.player1Id !== latestPlayer.id &&
+        m.teamA.player2Id !== latestPlayer.id &&
+        m.teamB.player1Id !== latestPlayer.id &&
+        m.teamB.player2Id !== latestPlayer.id
+    );
+    const orderedPlayers = [...remainingAttended, pendingPlayer, ...existingPending];
+    const nextPlayers = recalculateRelativeLateOffsets(
+      orderedPlayers,
+      activeMatches,
+      remainingQueuedMatches
+    );
+    playersRef.current = nextPlayers;
+    onUpdatePlayers(nextPlayers);
+
+    if (removedQueuedCount > 0) {
+      showRestoredNotice(
+        `${latestPlayer.name} 선수의 출석이 해제되어 대기열 경기 ${removedQueuedCount}건이 함께 정리되었습니다.`
+      );
+    }
+  }, [
+    attendanceReleaseConfirmPlayer,
+    activeMatches,
+    queuedMatches,
+    onDeletePlayerCleanup,
+    onUpdatePlayers,
+    showRestoredNotice,
+  ]);
+
+  useEffect(() => {
+    if (!attendanceReleaseConfirmPlayer) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        soundEffects.playRacketHit();
+        setAttendanceReleaseConfirmPlayer(null);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        handleConfirmReleaseAttendance();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [attendanceReleaseConfirmPlayer, handleConfirmReleaseAttendance]);
+
+  // Toggle shuttlecock submission (콕제출 완료/미완료 - 출석 완료된 선수만 전환)
+  const handleToggleShuttlecock = (id: string) => {
+    const nextPlayers = playersRef.current.map((p) =>
+      p.id === id && !p.attendancePending
+        ? { ...p, shuttlecockSubmitted: !p.shuttlecockSubmitted }
+        : p
+    );
+    playersRef.current = nextPlayers;
+    onUpdatePlayers(nextPlayers);
   };
 
   const attendedRankMap = React.useMemo(() => {
@@ -1696,15 +2137,37 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     return map;
   }, [players]);
 
-  const filteredPlayers = players.filter((p) =>
-    p.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const trimmedSearchQuery = searchQuery.trim().toLowerCase();
+  const filteredPlayers = !trimmedSearchQuery
+    ? players
+    : players.filter((p) => {
+        const tierShort = (TIER_LABELS[p.tier]?.short || p.tier).toLowerCase();
+        const coneStr =
+          p.coneNumber !== undefined && p.coneNumber !== null
+            ? String(p.coneNumber).toLowerCase()
+            : '';
+        return (
+          p.name.toLowerCase().includes(trimmedSearchQuery) ||
+          coneStr.includes(trimmedSearchQuery) ||
+          tierShort.includes(trimmedSearchQuery)
+        );
+      });
 
   const maleCount = players.filter((p) => p.gender === 'M').length;
   const femaleCount = players.filter((p) => p.gender === 'F').length;
-  const submittedShuttleCount = players.filter((p) => p.shuttlecockSubmitted).length;
+  const submittedShuttleCount = players.filter(
+    (p) => !p.attendancePending && p.shuttlecockSubmitted
+  ).length;
 
   const activeEditTargetId = editingPlayerId || editingRankId;
+  const editingPlayerIdRef = useRef<string | null>(editingPlayerId);
+  editingPlayerIdRef.current = editingPlayerId;
+  const editingRankIdRef = useRef<string | null>(editingRankId);
+  editingRankIdRef.current = editingRankId;
+  const handleSavePlayerNameRef = useRef(handleSavePlayerName);
+  handleSavePlayerNameRef.current = handleSavePlayerName;
+  const handleCommitRankChangeRef = useRef(handleCommitRankChange);
+  handleCommitRankChangeRef.current = handleCommitRankChange;
 
   // 비편집 상태에서 최대 뷰포트 높이 기록 (풀스크린 모드에서 키보드 오픈 시 높이 감소량 측정용)
   useEffect(() => {
@@ -1792,10 +2255,10 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
     const handlePointerDownOutside = (e: PointerEvent) => {
       const cardEl = playerCardRefs.current[activeEditTargetId];
       if (cardEl && !cardEl.contains(e.target as Node)) {
-        if (editingPlayerId) {
-          handleSavePlayerName(editingPlayerId);
-        } else if (editingRankId) {
-          handleCommitRankChange(editingRankId);
+        if (editingPlayerIdRef.current) {
+          handleSavePlayerNameRef.current(editingPlayerIdRef.current);
+        } else if (editingRankIdRef.current) {
+          handleCommitRankChangeRef.current(editingRankIdRef.current);
         }
       }
     };
@@ -1815,7 +2278,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       window.removeEventListener('resize', updateViewportAndScroll);
       document.removeEventListener('pointerdown', handlePointerDownOutside);
     };
-  }, [activeEditTargetId, editingPlayerId, scrollCardAboveKeyboard]);
+  }, [activeEditTargetId, editingPlayerId, editingRankId, scrollCardAboveKeyboard]);
 
   return (
     <div
@@ -1829,68 +2292,70 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       {/* Top Action & Stat Row */}
       <div className="space-y-3">
         <div className="flex items-center flex-wrap gap-2">
-          <h1 className="text-lg font-bold text-white flex flex-wrap items-center gap-2 shrink-0">
-            <Users className="w-5 h-5 text-emerald-400 shrink-0" />
+          <h1 className="text-lg font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2 shrink-0">
+            <User className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>참가자 명단</span>
-            <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+            <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
               {players.length}명
             </span>
             <span className="text-xs flex items-center gap-1.5 font-normal">
-              <span className="text-blue-400 font-semibold">남 {maleCount}명</span>
+              <span className="text-blue-600 dark:text-blue-400 font-semibold">남 {maleCount}명</span>
               <span className="text-slate-500">/</span>
-              <span className="text-pink-400 font-semibold">여 {femaleCount}명</span>
+              <span className="text-pink-600 dark:text-pink-400 font-semibold">여 {femaleCount}명</span>
             </span>
           </h1>
         </div>
 
-        {/* Second Row: 일괄 등록 & 전체 회원 버튼 */}
-        <div className="flex flex-wrap items-center gap-2 w-full">
-          <button
-            type="button"
-            onClick={() => {
-              soundEffects.playRacketHit();
-              newPlayerNameInputRef.current?.blur();
-              if (document.activeElement instanceof HTMLElement) {
-                document.activeElement.blur();
-              }
-              setShowBulkRegisterModal(true);
-            }}
-            className="flex-1 min-w-[120px] px-3 py-2 text-xs sm:text-sm font-bold rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 hover:text-white border border-emerald-500/40 hover:border-emerald-400/80 flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm shadow-emerald-500/20 active:scale-98 whitespace-nowrap min-h-[38px]"
-            title="참가자 명단 일괄 등록 (전체 회원 실시간 동기화)"
-          >
-            <ListPlus className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>일괄 등록</span>
-          </button>
+        {/* Second Row: 일괄 등록 & 전체 회원 버튼 (로그인 시에만 표시) */}
+        {isLoggedIn && (
+          <div className="flex flex-wrap items-center gap-2 w-full">
+            <button
+              type="button"
+              onClick={() => {
+                soundEffects.playRacketHit();
+                newPlayerNameInputRef.current?.blur();
+                if (document.activeElement instanceof HTMLElement) {
+                  document.activeElement.blur();
+                }
+                setShowBulkRegisterModal(true);
+              }}
+              className="flex-1 min-w-[120px] px-3 py-2 text-xs sm:text-sm font-bold rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 text-black dark:text-white border border-emerald-500/40 hover:border-emerald-400/80 flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm shadow-emerald-500/20 active:scale-98 whitespace-nowrap min-h-[38px]"
+              title="참가자 명단 일괄 등록 (전체 회원 실시간 동기화)"
+            >
+              <ListPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="text-black dark:text-white">일괄 등록</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              soundEffects.playRacketHit();
-              setShowMasterMemberModal(true);
-            }}
-            className="flex-1 min-w-[140px] px-3 py-2 text-xs sm:text-sm font-bold rounded-xl bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 hover:text-white border border-purple-500/40 hover:border-purple-400/80 flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm shadow-purple-500/20 active:scale-98 whitespace-nowrap min-h-[38px]"
-            title="클럽 전체 회원 명부 관리 (기기 내부 로컬 저장소 영구 보존)"
-          >
-            <Users className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-            <span>전체 회원</span>
-            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-purple-500/30 text-purple-200 font-bold border border-purple-400/30">
-              {masterMembers.length}
-            </span>
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => {
+                soundEffects.playRacketHit();
+                setShowMasterMemberModal(true);
+              }}
+              className="flex-1 min-w-[140px] px-3 py-2 text-xs sm:text-sm font-bold rounded-xl bg-purple-500/20 hover:bg-purple-500/35 text-black dark:text-white border border-purple-500/40 hover:border-purple-400/80 flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-sm shadow-purple-500/20 active:scale-98 whitespace-nowrap min-h-[38px]"
+              title="클럽 전체 회원 명부 관리 (로그인 계정 실시간 동기화)"
+            >
+              <Users className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 shrink-0" />
+              <span className="text-black dark:text-white">전체 회원</span>
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-purple-500/30 text-black dark:text-white font-bold border border-purple-400/30">
+                {masterMembers.length}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Restored Player Record Notice */}
       {restoredNotice && (
-        <div className="p-3 bg-emerald-500/15 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-emerald-300 animate-fadeIn shadow-sm">
+        <div className="p-3 bg-emerald-500/15 border border-emerald-500/40 rounded-xl flex items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300 animate-fadeIn shadow-sm">
           <div className="flex items-center gap-2">
-            <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>{restoredNotice}</span>
           </div>
           <button
             type="button"
             onClick={() => setRestoredNotice(null)}
-            className="p-1 hover:text-white text-emerald-400 transition-colors cursor-pointer"
+            className="p-1 hover:text-slate-900 dark:hover:text-white text-emerald-600 dark:text-emerald-400 transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1901,8 +2366,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       <div className="flex flex-col gap-2">
         <form
           onSubmit={handleAddPlayer}
-          className={`p-4 bg-slate-900/60 rounded-2xl border transition-all flex flex-col md:flex-row items-stretch md:items-center gap-3 ${
-            formNotice ? 'border-amber-500/60 shadow-sm shadow-amber-500/10' : 'border-slate-800'
+          className={`p-4 bg-white/60 dark:bg-slate-900/60 rounded-2xl border transition-all flex flex-col md:flex-row items-stretch md:items-center gap-3 ${
+            formNotice ? 'border-amber-500/60 shadow-sm shadow-amber-500/10' : 'border-slate-200 dark:border-slate-800'
           }`}
         >
           <div className="flex-1">
@@ -1915,12 +2380,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                 setName(e.target.value);
                 if (formNotice) setFormNotice(null);
               }}
-              className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              className="w-full px-3.5 py-2 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
             />
           </div>
 
           {/* Gender Toggle: 아무것도 선택되지 않은 초기 상태(null) 지원 */}
-          <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-700 shrink-0">
+          <div className="flex items-center bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-300 dark:border-slate-700 shrink-0">
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -1930,8 +2395,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
               }}
               className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
                 gender === 'M'
-                  ? 'bg-blue-500/20 text-blue-400 border border-blue-500/40 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/40 shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               남성
@@ -1945,8 +2410,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
               }}
               className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
                 gender === 'F'
-                  ? 'bg-pink-500/20 text-pink-400 border border-pink-500/40 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-pink-500/20 text-pink-600 dark:text-pink-400 border border-pink-500/40 shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               여성
@@ -1970,7 +2435,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
                     isSelected
                       ? `${meta.bg} ${meta.color} ring-2 ring-emerald-400 shadow-sm`
-                      : 'border-slate-800 text-slate-500 bg-slate-950 hover:text-slate-300'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-500 bg-slate-100 dark:bg-slate-950 hover:text-slate-800 dark:hover:text-slate-300'
                   }`}
                 >
                   {meta.short}
@@ -1980,46 +2445,95 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           </div>
 
           {/* Add Submit Button */}
-          <button
-            type="submit"
-            onMouseDown={(e) => e.preventDefault()}
-            className="px-4 py-2 bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>선수 추가</span>
-          </button>
+          {(() => {
+            const normalizedInput = name.trim().toLowerCase();
+            const isTestTrigger =
+              Boolean(onGenerateTestPlayers) &&
+              (normalizedInput === '테스트' || normalizedInput === 'test');
+            return (
+              <button
+                type="submit"
+                onMouseDown={(e) => e.preventDefault()}
+                className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                  isTestTrigger
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-sm shadow-amber-500/20'
+                    : 'bg-emerald-400 hover:bg-emerald-300 text-slate-950'
+                }`}
+              >
+                {isTestTrigger ? (
+                  <>
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    <span>테스트 24명 생성</span>
+                  </>
+                ) : (
+                  <>
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>선수 추가</span>
+                  </>
+                )}
+              </button>
+            );
+          })()}
 
           {/* Partner Button (파트너 버튼) */}
           <button
             type="button"
+            data-locked-partner={!isLoggedIn ? 'true' : undefined}
+            aria-disabled={!isLoggedIn}
             onClick={() => {
+              if (!isLoggedIn) {
+                if (onRequireLoginAlert) {
+                  onRequireLoginAlert();
+                } else {
+                  soundEffects.playScorePoint();
+                }
+                return;
+              }
               soundEffects.playScorePoint();
               setShowPartnerModal(true);
             }}
-            className="px-4 py-2 bg-gradient-to-r from-purple-500/20 to-pink-500/20 hover:from-purple-500/30 hover:to-pink-500/30 text-purple-200 border border-purple-500/40 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0 shadow-sm shadow-purple-500/15 active:scale-95"
-            title="두 선수를 파트너로 설정 (더 높은 확률로 같은 코트에 배정)"
+            className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0 active:scale-95 ${
+              !isLoggedIn
+                ? 'bg-slate-200/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-400/60 shadow-sm'
+                : 'bg-gradient-to-r from-purple-500/20 to-pink-500/20 hover:from-purple-500/30 hover:to-pink-500/30 text-black dark:text-white border border-purple-500/40 shadow-sm shadow-purple-500/15'
+            }`}
+            title={
+              !isLoggedIn
+                ? '로그인 후 이용할 수 있습니다.'
+                : '두 선수를 파트너로 설정 (더 높은 확률로 같은 코트에 배정)'
+            }
           >
-            <CrossedRacketsIcon className="w-3.5 h-3.5 text-pink-400" />
-            <span>파트너</span>
-            {getUniquePartnerPairs(players).length > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-purple-500/30 text-purple-200 text-[10px] font-mono font-bold">
-                {getUniquePartnerPairs(players).length}쌍
-              </span>
+            {!isLoggedIn ? (
+              <>
+                <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <CrossedRacketsIcon className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                <span className="text-slate-500 dark:text-slate-400">파트너</span>
+              </>
+            ) : (
+              <>
+                <CrossedRacketsIcon className="w-3.5 h-3.5 text-pink-600 dark:text-pink-400 shrink-0" />
+                <span className="text-black dark:text-white">파트너</span>
+                {getUniquePartnerPairs(players).length > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-purple-500/30 text-black dark:text-white text-[10px] font-mono font-bold">
+                    {getUniquePartnerPairs(players).length}쌍
+                  </span>
+                )}
+              </>
             )}
           </button>
         </form>
 
         {/* Inline Warning Notice */}
         {formNotice && (
-          <div className="px-3.5 py-2 bg-amber-500/15 border border-amber-500/40 rounded-xl text-xs text-amber-300 flex items-center justify-between gap-2 animate-fadeIn shadow-sm">
+          <div className="px-3.5 py-2 bg-amber-500/15 border border-amber-500/40 rounded-xl text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2 animate-fadeIn shadow-sm">
             <div className="flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span className="font-medium">{formNotice}</span>
             </div>
             <button
               type="button"
               onClick={() => setFormNotice(null)}
-              className="p-1 hover:text-white text-amber-400 transition-colors cursor-pointer"
+              className="p-1 hover:text-slate-900 dark:hover:text-white text-amber-600 dark:text-amber-400 transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -2027,18 +2541,24 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         )}
 
         {/* Shuttlecock Submission & Cone Check Controls (참가자 등록 배너 아래쪽) */}
-        <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2 px-1">
-          <span className="text-amber-400 font-semibold flex items-center gap-1">
-            <span>🏸 콕제출</span>
+        <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-2 px-1">
+          <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1">
+            <Check className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
+            <span>콕제출</span>
             <span className="font-mono tabular-nums">{submittedShuttleCount}/{players.length}명</span>
             {submittedShuttleCount > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   soundEffects.playRacketHit();
-                  onUpdatePlayers(players.map((p) => ({ ...p, shuttlecockSubmitted: false })));
+                  const nextPlayers = playersRef.current.map((p) => ({
+                    ...p,
+                    shuttlecockSubmitted: false,
+                  }));
+                  playersRef.current = nextPlayers;
+                  onUpdatePlayers(nextPlayers);
                 }}
-                className="ml-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 cursor-pointer transition-all shadow-sm active:scale-95"
+                className="ml-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border border-amber-500/40 cursor-pointer transition-all shadow-sm active:scale-95"
                 title="모든 선수의 콕제출 상태 초기화"
               >
                 초기화
@@ -2047,16 +2567,16 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           </span>
           <span>·</span>
           <label
-            className="flex items-center gap-1.5 text-xs text-slate-300 font-semibold cursor-pointer select-none px-2 py-0.5 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700/80 hover:border-amber-400/50 transition-colors"
+            className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 font-semibold cursor-pointer select-none px-2 py-0.5 rounded-lg bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-300/80 dark:border-slate-700/80 hover:border-amber-400/50 transition-colors"
             title="체크 시 새 참가자 등록 시 꼬깔 번호 입력 메뉴가 표시되며, 체크 해제 시 바로 등록됩니다"
           >
             <input
               type="checkbox"
               checked={isConePromptEnabled}
               onChange={(e) => handleToggleConePrompt(e.target.checked)}
-              className="w-3.5 h-3.5 rounded border-slate-600 text-amber-400 focus:ring-amber-400 focus:ring-offset-slate-900 accent-amber-400 cursor-pointer"
+              className="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-400 focus:ring-offset-slate-900 accent-amber-400 cursor-pointer"
             />
-            <span className={isConePromptEnabled ? 'text-amber-300 font-bold' : 'text-slate-400 font-medium'}>
+            <span className={isConePromptEnabled ? 'text-amber-700 dark:text-amber-300 font-bold' : 'text-slate-500 dark:text-slate-400 font-medium'}>
               꼬깔확인
             </span>
           </label>
@@ -2069,20 +2589,32 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
           <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
-            placeholder="이름으로 검색..."
+            placeholder="이름, 꼬깔번호, 급수로 검색..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3 py-1.5 bg-slate-900 border border-slate-800 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            className="w-full pl-9 pr-8 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              title="검색어 지우기"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       {/* Player Card Grid */}
       {filteredPlayers.length === 0 ? (
-        <div className="p-12 text-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/30">
-          <Users className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-          <div className="text-sm font-semibold text-slate-400">
-            등록된 참가자가 없습니다
+        <div className="p-12 text-center rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/30 dark:bg-slate-900/30">
+          <User className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+          <div className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+            {trimmedSearchQuery
+              ? `'${searchQuery.trim()}' 검색 결과가 없습니다`
+              : '등록된 참가자가 없습니다'}
           </div>
         </div>
       ) : (
@@ -2091,7 +2623,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
             const tierMeta = TIER_LABELS[player.tier] || TIER_LABELS.Beginner;
             const isDragging = draggedPlayerId === player.id;
             const isDragOver = dragOverPlayerId === player.id;
-            const canDrag = !editingPlayerId && !searchQuery;
+            const canDrag = !editingPlayerId && !editingRankId && !trimmedSearchQuery;
 
             const isEditingCard = editingPlayerId === player.id || editingRankId === player.id;
 
@@ -2099,16 +2631,13 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
               <div
                 key={player.id}
                 data-player-card-id={player.id}
+                data-dragging={isDragging ? 'true' : undefined}
                 ref={(el) => {
                   playerCardRefs.current[player.id] = el;
                 }}
-                draggable={canDrag && dragHandleActivePlayerId === player.id && !touchDragActiveIdRef.current}
-                onDragStart={(e) => handleDragStart(e, player.id)}
-                onDragOver={(e) => handleDragOver(e, player.id)}
-                onDrop={(e) => handleDrop(e, player.id)}
-                onDragEnd={handleDragEnd}
-                onTouchStart={(e) => handleCardTouchStart(e, player.id, false)}
-                onMouseDown={(e) => handleCardMouseDown(e, player.id, false)}
+                title={canDrag ? '길게 터치하거나 드래그하여 선수 순서 변경' : undefined}
+                onTouchStart={(e) => handleCardTouchStart(e, player.id)}
+                onMouseDown={(e) => handleCardMouseDown(e, player.id)}
                 onContextMenu={(e) => {
                   if (canDrag) {
                     e.preventDefault();
@@ -2121,13 +2650,15 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   }
                 }}
                 className={`px-3 sm:px-3.5 py-2.5 rounded-xl border transition-all flex items-center justify-between gap-2 min-h-[46px] select-none touch-manipulation ${
+                  canDrag ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : ''
+                } ${
                   isEditingCard
-                    ? 'border-emerald-400 ring-2 ring-emerald-500/50 bg-slate-900 shadow-xl shadow-emerald-950/60 relative z-30'
+                    ? 'border-emerald-400 ring-2 ring-emerald-500/50 bg-white dark:bg-slate-900 shadow-xl shadow-emerald-200/60 dark:shadow-emerald-950/60 relative z-30'
                     : isDragging
-                    ? 'border-emerald-400 ring-2 ring-emerald-400 bg-emerald-950/60 shadow-xl scale-[1.02] z-20'
+                    ? 'border-emerald-400 dark:border-emerald-400 ring-2 ring-emerald-400/90 dark:ring-emerald-400 bg-emerald-100/70 dark:bg-emerald-950/60 shadow-lg shadow-emerald-200/60 dark:shadow-xl dark:shadow-emerald-950/40 scale-[1.02] z-20'
                     : isDragOver
-                    ? 'border-emerald-400 ring-2 ring-emerald-400 bg-slate-900 shadow-lg scale-[1.01]'
-                    : 'bg-slate-900/80 border-slate-800 hover:border-slate-700'
+                    ? 'border-emerald-400 ring-2 ring-emerald-400/80 dark:ring-emerald-400 bg-emerald-50/80 dark:bg-slate-900 shadow-md dark:shadow-lg scale-[1.01]'
+                    : 'bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                 }`}
                 style={{
                   WebkitTouchCallout: 'none',
@@ -2139,30 +2670,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                     : {}),
                 }}
               >
-                {/* Left: Drag Handle + Index & Name (수정 가능) */}
+                {/* Left: Index & Name (길게 터치/드래그로 순서 변경, 클릭으로 번호/이름 수정) */}
                 <div className="flex items-center gap-1.5 min-w-0">
-                  {canDrag && (
-                    <div
-                      title="길게 터치하거나 드래그하여 선수 순서 변경"
-                      onTouchStart={(e) => {
-                        e.stopPropagation();
-                        handleCardTouchStart(e, player.id, true);
-                      }}
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                        handleCardMouseDown(e, player.id, true);
-                      }}
-                      onMouseUp={() => setDragHandleActivePlayerId(null)}
-                      style={{ touchAction: 'none', WebkitTouchCallout: 'none', userSelect: 'none' }}
-                      className="cursor-grab active:cursor-grabbing p-1.5 -ml-1.5 text-slate-500 hover:text-emerald-400 active:text-emerald-300 transition-colors shrink-0"
-                    >
-                      <GripVertical className="w-3.5 h-3.5" />
-                    </div>
-                  )}
                   {player.attendancePending ? (
                     <span
                       title="출석 전 (출석 버튼 클릭 시 참가 순서 부여)"
-                      className="w-7 h-6 flex items-center justify-center text-xs font-mono font-bold text-slate-600 select-none shrink-0"
+                      className="w-7 h-6 -ml-1 flex items-center justify-center text-xs font-mono font-bold text-slate-600 select-none shrink-0"
                     >
                       -
                     </span>
@@ -2188,20 +2701,24 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                           setEditingRankId(null);
                         }
                       }}
-                      className="w-9 text-center text-xs font-mono font-bold bg-slate-950 border border-emerald-400 rounded px-1 py-0.5 text-emerald-300 focus:outline-none shrink-0"
-                      autoFocus
+                      className="w-9 -ml-1 text-center text-xs font-mono font-bold bg-slate-100 dark:bg-slate-950 border border-emerald-400 rounded px-1 py-0.5 text-emerald-700 dark:text-emerald-300 focus:outline-none shrink-0"
                     />
                   ) : (
                     <button
                       type="button"
+                      data-rank-btn="true"
                       onClick={() =>
                         handleStartEditRank(
                           player.id,
                           attendedRankMap.get(player.id) ?? idx + 1
                         )
                       }
-                      title={`순서 번호 변경 (현재 ${attendedRankMap.get(player.id) ?? idx + 1}번 / 클릭하여 번호 수정 시 해당 위치로 이동)`}
-                      className="w-7 h-6 flex items-center justify-center text-xs font-mono font-bold text-slate-400 hover:text-emerald-400 hover:bg-emerald-500/10 hover:border-emerald-500/40 border border-transparent rounded transition-all shrink-0 cursor-pointer"
+                      title={`순서 번호 변경 (현재 ${attendedRankMap.get(player.id) ?? idx + 1}번 / 클릭하여 번호 수정 또는 길게 터치·드래그하여 순서 변경)`}
+                      className={`w-7 h-6 -ml-1 flex items-center justify-center text-xs font-mono font-bold border border-transparent rounded transition-all shrink-0 cursor-pointer ${
+                        draggedPlayerId
+                          ? 'text-slate-500 dark:text-slate-400 bg-transparent border-transparent'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-500/10 hover:border-emerald-500/40'
+                      }`}
                     >
                       {attendedRankMap.get(player.id) ?? idx + 1}
                     </button>
@@ -2233,9 +2750,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                           if (e.key === 'Escape') setEditingPlayerId(null);
                         }}
                         enterKeyHint="done"
-                        className="text-xs sm:text-sm font-bold bg-slate-950 border border-emerald-500 px-2 py-0.5 rounded text-white focus:outline-none w-20 sm:w-24"
+                        className="text-xs sm:text-sm font-bold bg-slate-100 dark:bg-slate-950 border border-emerald-500 px-2 py-0.5 rounded text-slate-900 dark:text-white focus:outline-none w-20 sm:w-24"
                         placeholder="이름"
-                        autoFocus
                       />
                       <input
                         type="text"
@@ -2257,7 +2773,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                         enterKeyHint="done"
                         placeholder="꼬깔"
                         title="꼬깔 번호"
-                        className="text-xs sm:text-sm font-bold font-mono bg-slate-950 border border-amber-400 px-1 py-0.5 rounded text-amber-300 focus:outline-none w-11 text-center"
+                        className="text-xs sm:text-sm font-bold font-mono bg-slate-100 dark:bg-slate-950 border border-amber-400 px-1 py-0.5 rounded text-amber-700 dark:text-amber-300 focus:outline-none w-11 text-center"
                       />
                     </form>
                   ) : (
@@ -2271,8 +2787,8 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                               ? 'text-blue-400/90 line-through decoration-2 decoration-slate-200/40'
                               : 'text-pink-400/90 line-through decoration-2 decoration-slate-200/40'
                             : player.gender === 'M'
-                            ? 'text-blue-400 hover:text-blue-300'
-                            : 'text-pink-400 hover:text-pink-300'
+                            ? 'text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300'
+                            : 'text-pink-600 dark:text-pink-400 hover:text-pink-700 dark:hover:text-pink-300'
                         }`}
                         title={
                           player.attendancePending
@@ -2283,6 +2799,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                         {player.name}{player.coneNumber ? ` ${player.coneNumber}` : ''}
                       </span>
                       <PartnerDot player={player} allPlayers={players} size="md" />
+                      <ExclusionDot player={player} allPlayers={players} size="sm" />
                       {player.specialStatus && (
                         <button
                           type="button"
@@ -2294,32 +2811,32 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                           title="클릭하여 상태 해제"
                           className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-black border shrink-0 cursor-pointer transition-all ${
                             isPlayerLastMatchCompleted(player)
-                              ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-500/80'
+                              ? 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border-slate-500/80'
                               : player.specialStatus === 'resting'
-                              ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-400/70 animate-pulse'
+                              ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border-amber-400/70 animate-pulse'
                               : player.specialStatus === 'lesson'
-                              ? 'bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border-indigo-400/70 animate-pulse'
-                              : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border-rose-400/70 animate-pulse'
+                              ? 'bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-700 dark:text-indigo-300 border-indigo-400/70 animate-pulse'
+                              : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-700 dark:text-rose-300 border-rose-400/70 animate-pulse'
                           }`}
                         >
                           {isPlayerLastMatchCompleted(player) ? (
                             <>
-                              <DoorOpen className="w-2.5 h-2.5 text-slate-300" />
+                              <DoorOpen className="w-2.5 h-2.5 text-slate-700 dark:text-slate-300" />
                               <span>퇴장!</span>
                             </>
                           ) : player.specialStatus === 'resting' ? (
                             <>
-                              <Coffee className="w-2.5 h-2.5 text-amber-300" />
+                              <Coffee className="w-2.5 h-2.5 text-amber-700 dark:text-amber-300" />
                               <span>휴식중</span>
                             </>
                           ) : player.specialStatus === 'lesson' ? (
                             <>
-                              <GraduationCap className="w-2.5 h-2.5 text-indigo-300" />
+                              <GraduationCap className="w-2.5 h-2.5 text-indigo-700 dark:text-indigo-300" />
                               <span>레슨중</span>
                             </>
                           ) : (
                             <>
-                              <Flag className="w-2.5 h-2.5 text-rose-300" />
+                              <Flag className="w-2.5 h-2.5 text-rose-700 dark:text-rose-300" />
                               <span>막판!</span>
                             </>
                           )}
@@ -2328,7 +2845,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                       <button
                         type="button"
                         onClick={() => handleStartEditName(player)}
-                        className="opacity-60 group-hover/name:opacity-100 p-0.5 text-slate-400 hover:text-emerald-400 transition-opacity cursor-pointer shrink-0"
+                        className="opacity-60 group-hover/name:opacity-100 p-0.5 text-slate-500 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-opacity cursor-pointer shrink-0"
                         title={`${player.name} 이름 수정`}
                       >
                         <Edit2 className="w-3 h-3" />
@@ -2337,49 +2854,73 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   )}
                 </div>
 
-                {/* Right: 출석 버튼 (미출석 시 먼저 표시) -> 콕제출 버튼 -> 완료 버튼 + Tier Selector + Delete */}
-                <div className="flex items-center gap-2 shrink-0">
+                {/* Right: 미출석 시 콕제출 자리에 [✓ 출석] 버튼 표시 -> 출석 완료 시 출석 체크(cyan) + 콕제출 버튼/체크(amber) 표시 + Tier Selector + Delete */}
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                   {player.attendancePending ? (
+                    /* 미출석 상태: 기존 콕제출 버튼 자리에 [✓ 출석] 박스 버튼만 표시 */
                     <button
                       type="button"
+                      data-attendance-btn="pending"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleConfirmAttendance(player.id);
                       }}
                       title={`${player.name} 출석 확인 (클릭 시 오름차순 참가 순서로 등록)`}
-                      className="px-2.5 sm:px-3 py-1 rounded-lg text-[11px] sm:text-xs font-bold bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 border border-cyan-400/70 transition-all cursor-pointer flex items-center gap-1 shadow-sm shadow-cyan-500/20 shrink-0 active:scale-95"
+                      className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-bold bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-700 dark:text-cyan-300 border border-cyan-400/70 transition-all cursor-pointer flex items-center gap-1 shadow-sm shadow-cyan-500/20 shrink-0 active:scale-95"
                     >
-                      <Check className="w-3 h-3 text-cyan-300 stroke-[2.5]" />
+                      <Check className="w-3 h-3 text-cyan-700 dark:text-cyan-300 stroke-[2.5]" />
                       <span>출석</span>
                     </button>
-                  ) : !player.shuttlecockSubmitted ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        soundEffects.playRacketHit();
-                        handleToggleShuttlecock(player.id);
-                      }}
-                      title={`${player.name} 콕제출 확인 (클릭 시 완료로 전환)`}
-                      className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/70 animate-pulse transition-all cursor-pointer flex items-center gap-1 shadow-sm shadow-amber-500/20 shrink-0"
-                    >
-                      <span className="text-[11px]">🏸</span>
-                      <span>콕제출</span>
-                    </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        soundEffects.playScorePoint();
-                        handleToggleShuttlecock(player.id);
-                      }}
-                      title="콕제출 완료 (실수로 누른 경우 다시 눌러 되돌리기)"
-                      className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 border border-emerald-500/40 transition-all cursor-pointer flex items-center gap-1 shrink-0"
-                    >
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span>완료</span>
-                    </button>
+                    <>
+                      {/* 1) 출석 완료: 박스 없이 동일 색상(cyan) 체크 버튼만 표시 (클릭 시 출석 해제 확인/취소창) */}
+                      <button
+                        type="button"
+                        data-attendance-btn="completed"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRequestReleaseAttendance(player);
+                        }}
+                        title={`${player.name} 출석 완료 (클릭 시 출석 해제)`}
+                        aria-label={`${player.name} 출석 완료 - 클릭하여 출석 해제`}
+                        className="p-1 text-cyan-600 dark:text-cyan-400 hover:text-cyan-500 dark:hover:text-cyan-300 transition-transform cursor-pointer flex items-center justify-center shrink-0 active:scale-90"
+                      >
+                        <Check className="w-4 h-4 stroke-[2.75]" />
+                      </button>
+
+                      {/* 2) 출석 완료 후 표시되는 콕제출 버튼: 미제출 시 [✓ 콕제출] -> 완료 시 박스 없이 동일 색상(amber) 체크 버튼 (알림 없이 즉시 되돌리기) */}
+                      {!player.shuttlecockSubmitted ? (
+                        <button
+                          type="button"
+                          data-shuttlecock-btn="pending"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            soundEffects.playRacketHit();
+                            handleToggleShuttlecock(player.id);
+                          }}
+                          title={`${player.name} 콕제출 확인 (클릭 시 완료로 전환)`}
+                          className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border border-amber-400/70 animate-pulse transition-all cursor-pointer flex items-center gap-1 shadow-sm shadow-amber-500/20 shrink-0 active:scale-95"
+                        >
+                          <Check className="w-3 h-3 text-amber-700 dark:text-amber-300 stroke-[2.5]" />
+                          <span>콕제출</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-shuttlecock-btn="completed"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            soundEffects.playScorePoint();
+                            handleToggleShuttlecock(player.id);
+                          }}
+                          title={`${player.name} 콕제출 완료 (클릭 시 콕제출 전 상태로 되돌리기)`}
+                          aria-label={`${player.name} 콕제출 완료 - 클릭하여 되돌리기`}
+                          className="p-1 text-amber-600 dark:text-amber-400 hover:text-amber-500 dark:hover:text-amber-300 transition-transform cursor-pointer flex items-center justify-center shrink-0 active:scale-90"
+                        >
+                          <Check className="w-4 h-4 stroke-[2.75]" />
+                        </button>
+                      )}
+                    </>
                   )}
 
                   {/* Interactive Tier / Rank Selector (급수 수정) */}
@@ -2390,14 +2931,14 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                       title={`${player.name} 급수(조) 변경`}
                       className={`text-[11px] font-bold pl-2 pr-5 py-0.5 rounded-lg border appearance-none cursor-pointer focus:outline-none transition-all ${tierMeta.bg} ${tierMeta.color} hover:brightness-125 focus:ring-1 focus:ring-emerald-400`}
                     >
-                      <option value="S" className="bg-slate-900 text-rose-400 font-bold">S조</option>
-                      <option value="A" className="bg-slate-900 text-amber-400">A조</option>
-                      <option value="B" className="bg-slate-900 text-emerald-400">B조</option>
-                      <option value="C" className="bg-slate-900 text-sky-400">C조</option>
-                      <option value="D" className="bg-slate-900 text-indigo-400">D조</option>
-                      <option value="Beginner" className="bg-slate-900 text-purple-400">E조</option>
+                      <option value="S" className="bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 font-bold">S조</option>
+                      <option value="A" className="bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400">A조</option>
+                      <option value="B" className="bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400">B조</option>
+                      <option value="C" className="bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400">C조</option>
+                      <option value="D" className="bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400">D조</option>
+                      <option value="Beginner" className="bg-white dark:bg-slate-900 text-purple-600 dark:text-purple-400">E조</option>
                     </select>
-                    <ChevronDown className="w-3 h-3 absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none opacity-60 text-slate-300" />
+                    <ChevronDown className="w-3 h-3 absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none opacity-60 text-slate-700 dark:text-slate-300" />
                   </div>
 
                   {/* Delete Player Button */}
@@ -2406,7 +2947,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                     type="button"
                     onClick={() => handleDeletePlayer(player.id)}
                     title="참가자 삭제"
-                    className="p-1 text-slate-500 hover:text-rose-400 transition-colors cursor-pointer"
+                    className="p-1 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -2419,81 +2960,83 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
 
 
 
-      {/* Partner Configuration Modal */}
-      <PartnerModal
-        isOpen={showPartnerModal}
-        onClose={() => setShowPartnerModal(false)}
-        players={players}
-        onUpdatePlayers={onUpdatePlayers}
-      />
+      {/* Partner Configuration Modal (로그인 시에만 렌더링) */}
+      {isLoggedIn && (
+        <PartnerModal
+          isOpen={showPartnerModal}
+          onClose={() => setShowPartnerModal(false)}
+          players={players}
+          onUpdatePlayers={onUpdatePlayers}
+        />
+      )}
 
-      {/* Master Members Management Modal */}
-      <MasterMemberModal
-        isOpen={showMasterMemberModal}
-        onClose={() => setShowMasterMemberModal(false)}
-        masterMembers={masterMembers}
-        onUpdateMasterMembers={handleUpdateMasterMembers}
-        currentPlayers={players}
-        onUpdatePlayers={onUpdatePlayers}
-        onSyncMemberEdit={onSyncMemberEdit}
-        onOpenTestConfirm={
-          onGenerateTestPlayers
-            ? () => {
-                soundEffects.playRacketHit();
-                setShowTestConfirmModal(true);
-              }
-            : undefined
-        }
-        onAddPlayerToToday={(mName, mGender, mTier, mId) => {
-          newPlayerNameInputRef.current?.blur();
-          if (document.activeElement instanceof HTMLElement) {
-            document.activeElement.blur();
-          }
-          const already = players.some(
-            (p) =>
-              (mId && p.masterMemberId === mId) ||
-              (p.name.trim().toLowerCase() === mName.trim().toLowerCase() &&
-                p.gender === mGender &&
-                p.tier === mTier)
-          );
-          if (already) {
-            showAlert(
-              `'${mName}' (${mGender === 'M' ? '남성' : '여성'}, ${
-                TIER_LABELS[mTier]?.short || mTier
-              }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
+      {/* Master Members Management Modal (로그인 시에만 렌더링) */}
+      {isLoggedIn && (
+        <MasterMemberModal
+          isOpen={showMasterMemberModal}
+          onClose={() => setShowMasterMemberModal(false)}
+          masterMembers={masterMembers}
+          onUpdateMasterMembers={handleUpdateMasterMembers}
+          currentPlayers={players}
+          onUpdatePlayers={onUpdatePlayers}
+          onSyncMemberEdit={onSyncMemberEdit}
+          onAddPlayerToToday={(mName, mGender, mTier, mId) => {
+            newPlayerNameInputRef.current?.blur();
+            if (document.activeElement instanceof HTMLElement) {
+              document.activeElement.blur();
+            }
+            const alreadyPlayer = playersRef.current.find(
+              (p) =>
+                (mId && p.masterMemberId === mId) ||
+                (p.name.trim().toLowerCase() === mName.trim().toLowerCase() &&
+                  p.gender === mGender &&
+                  p.tier === mTier)
             );
-            return;
-          }
-          if (isConePromptEnabled) {
-            soundEffects.playRacketHit();
-            setPendingAddPlayer({
-              name: mName,
-              gender: mGender,
-              tier: mTier,
-              masterMemberId: mId,
-              fromMasterModal: true,
-            });
-            setShowConePromptModal(true);
-          } else {
-            executeAddPlayer(mName, mGender, mTier, mId, undefined, {
-              shouldFocusNameInput: false,
-            });
-          }
-        }}
-      />
+            if (alreadyPlayer) {
+              showAlert(
+                alreadyPlayer.attendancePending
+                  ? `'${mName}' (${mGender === 'M' ? '남성' : '여성'}, ${
+                      TIER_LABELS[mTier]?.short || mTier
+                    }) 선수는 이미 미출석 대기 상태로 등록되어 있습니다. 명단에서 [출석] 버튼을 눌러 주세요.`
+                  : `'${mName}' (${mGender === 'M' ? '남성' : '여성'}, ${
+                      TIER_LABELS[mTier]?.short || mTier
+                    }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
+              );
+              return;
+            }
+            if (isConePromptEnabled) {
+              soundEffects.playRacketHit();
+              setPendingAddPlayer({
+                name: mName,
+                gender: mGender,
+                tier: mTier,
+                masterMemberId: mId,
+                fromMasterModal: true,
+              });
+              setShowConePromptModal(true);
+            } else {
+              executeAddPlayer(mName, mGender, mTier, mId, undefined, {
+                shouldFocusNameInput: false,
+              });
+            }
+          }}
+        />
+      )}
 
-      {/* Bulk Registration Modal (전체 회원 실시간 동기화 일괄등록) */}
-      <BulkRegisterModal
-        isOpen={showBulkRegisterModal}
-        onClose={() => setShowBulkRegisterModal(false)}
-        masterMembers={masterMembers}
-        currentPlayers={players}
-        onExecuteBatchRegister={handleExecuteBatchRegister}
-        onCompleteNotice={(msg) => {
-          setRestoredNotice(msg);
-          setTimeout(() => setRestoredNotice(null), 5000);
-        }}
-      />
+      {/* Bulk Registration Modal (로그인 시에만 렌더링) */}
+      {isLoggedIn && (
+        <BulkRegisterModal
+          isOpen={showBulkRegisterModal}
+          onClose={() => setShowBulkRegisterModal(false)}
+          masterMembers={masterMembers}
+          isLoggedIn={isLoggedIn}
+          currentPlayers={players}
+          onExecuteBatchRegister={handleExecuteBatchRegister}
+          onCompleteNotice={(msg) => {
+            showRestoredNotice(msg, 5000);
+          }}
+        />
+      )}
 
       {/* Matching Member Selection Modal */}
       <MemberSelectModal
@@ -2508,18 +3051,22 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         matchedMembers={selectMatchedMembers}
         currentPlayers={players}
         onSelectMember={(member) => {
-          const already = players.some(
+          const alreadyPlayer = playersRef.current.find(
             (p) =>
               (p.masterMemberId && p.masterMemberId === member.id) ||
               (p.name.trim().toLowerCase() === member.name.trim().toLowerCase() &&
                 p.gender === member.gender &&
                 p.tier === member.tier)
           );
-          if (already) {
+          if (alreadyPlayer) {
             showAlert(
-              `'${member.name}' (${member.gender === 'M' ? '남성' : '여성'}, ${
-                TIER_LABELS[member.tier]?.short || member.tier
-              }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
+              alreadyPlayer.attendancePending
+                ? `'${member.name}' (${member.gender === 'M' ? '남성' : '여성'}, ${
+                    TIER_LABELS[member.tier]?.short || member.tier
+                  }) 선수는 이미 미출석 대기 상태로 등록되어 있습니다. 명단에서 [출석] 버튼을 눌러 주세요.`
+                : `'${member.name}' (${member.gender === 'M' ? '남성' : '여성'}, ${
+                    TIER_LABELS[member.tier]?.short || member.tier
+                  }) 선수는 이미 당일 참가자 명단에 등록되어 있습니다.`
             );
             return;
           }
@@ -2587,21 +3134,21 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       {/* Reliable In-App Alert Modal */}
       {alertModalMessage && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
           onClick={() => setAlertModalMessage(null)}
         >
           <div
-            className="relative w-full max-w-sm bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150"
+            className="relative w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-300/90 dark:border-slate-700/90 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
           >
-            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto mb-3.5 shadow-sm shadow-amber-500/20">
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 mx-auto mb-3.5 shadow-sm shadow-amber-500/20">
               <AlertCircle className="w-6 h-6" />
             </div>
 
-            <h3 className="text-base font-bold text-white mb-2">알림</h3>
-            <p className="text-sm text-slate-300 leading-relaxed mb-5 whitespace-pre-line font-medium">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white mb-2">알림</h3>
+            <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed mb-5 whitespace-pre-line font-medium">
               {alertModalMessage}
             </p>
 
@@ -2620,27 +3167,27 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       {/* Test Players 24 Generation Confirmation Modal (테스트 선수 24명 생성 확인/취소 안내 메뉴) */}
       {showTestConfirmModal && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
           onClick={() => {
             soundEffects.playRacketHit();
             setShowTestConfirmModal(false);
           }}
         >
           <div
-            className="relative w-full max-w-sm bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150 space-y-4"
+            className="relative w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-300/90 dark:border-slate-700/90 rounded-2xl shadow-2xl p-6 text-center animate-in zoom-in-95 duration-150 space-y-4"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
           >
-            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto shadow-sm shadow-amber-500/20">
-              <FlaskConical className="w-6 h-6 text-amber-400" />
+            <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-600 dark:text-amber-400 mx-auto shadow-sm shadow-amber-500/20">
+              <FlaskConical className="w-6 h-6 text-amber-600 dark:text-amber-400" />
             </div>
 
             <div className="space-y-1.5">
-              <h3 className="text-base font-black text-white">
+              <h3 className="text-base font-black text-slate-900 dark:text-white">
                 테스트 선수 24명을 생성 하겠습니까?
               </h3>
-              <p className="text-xs text-slate-400 leading-relaxed">
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 임의의 이름과 급수를 가진 선수 24명이 참가자 명단에 추가됩니다. (전체 회원 명부에는 등록되지 않습니다)
               </p>
             </div>
@@ -2652,7 +3199,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   soundEffects.playRacketHit();
                   setShowTestConfirmModal(false);
                 }}
-                className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold text-xs transition-colors cursor-pointer"
+                className="py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-bold text-xs transition-colors cursor-pointer"
               >
                 취소
               </button>
@@ -2660,12 +3207,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                 type="button"
                 autoFocus
                 onClick={() => {
-                  soundEffects.playWhistle();
                   onGenerateTestPlayers?.();
                   setShowTestConfirmModal(false);
                   setShowMasterMemberModal(false);
-                  setRestoredNotice(
-                    '참가자 명단에 임의의 이름과 급수를 가진 선수 24명이 생성되었습니다 (전체 회원 등록 제외)'
+                  showRestoredNotice(
+                    '참가자 명단에 임의의 이름과 급수를 가진 선수 24명이 생성되었습니다 (전체 회원 등록 제외)',
+                    5000
                   );
                 }}
                 className="py-2.5 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.98] text-slate-950 font-black text-xs transition-all shadow-md shadow-amber-500/20 cursor-pointer flex items-center justify-center gap-1"
@@ -2678,17 +3225,70 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
         </div>
       )}
 
+      {/* Attendance Release Confirmation Modal (출석 완료 체크 클릭 시 출석 해제 확인/취소 안내창) */}
+      {attendanceReleaseConfirmPlayer && (
+        <div
+          data-court-modal="true"
+          data-attendance-release-modal="true"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          onClick={() => {
+            soundEffects.playRacketHit();
+            setAttendanceReleaseConfirmPlayer(null);
+          }}
+        >
+          <div
+            className="relative w-full max-w-xs bg-white dark:bg-slate-900 border border-slate-300/90 dark:border-slate-700/90 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="출석 해제 확인"
+          >
+            <div className="space-y-1.5">
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center mx-auto border bg-cyan-500/15 border-cyan-500/35 text-cyan-600 dark:text-cyan-400">
+                <Check className="w-5 h-5 stroke-[2.5]" />
+              </div>
+              <h4 className="text-sm font-black text-slate-900 dark:text-white">
+                {attendanceReleaseConfirmPlayer.name}
+              </h4>
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200 leading-relaxed">
+                출석을 해제 하시겠습니까?
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  soundEffects.playRacketHit();
+                  setAttendanceReleaseConfirmPlayer(null);
+                }}
+                className="py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={handleConfirmReleaseAttendance}
+                className="py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 active:scale-[0.98] text-slate-950 font-black text-xs transition-all cursor-pointer shadow-sm shadow-cyan-500/20"
+              >
+                확인
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Special Status Release Confirmation Modal (휴식중/레슨중/막판!/퇴장! 상태 해제 확인 안내창) */}
       {statusConfirmPlayer && (
         <div
-          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
           onClick={() => {
             soundEffects.playRacketHit();
             setStatusConfirmPlayer(null);
           }}
         >
           <div
-            className="relative w-full max-w-xs bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150 space-y-4"
+            className="relative w-full max-w-xs bg-white dark:bg-slate-900 border border-slate-300/90 dark:border-slate-700/90 rounded-2xl shadow-2xl p-5 text-center animate-in zoom-in-95 duration-150 space-y-4"
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
@@ -2697,12 +3297,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
               <div
                 className={`w-10 h-10 rounded-xl flex items-center justify-center mx-auto border ${
                   isPlayerLastMatchCompleted(statusConfirmPlayer)
-                    ? 'bg-slate-600/25 border-slate-500/50 text-slate-300'
+                    ? 'bg-slate-600/25 border-slate-500/50 text-slate-700 dark:text-slate-300'
                     : statusConfirmPlayer.specialStatus === 'resting'
-                    ? 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+                    ? 'bg-amber-500/15 border-amber-500/30 text-amber-600 dark:text-amber-400'
                     : statusConfirmPlayer.specialStatus === 'lesson'
-                    ? 'bg-indigo-500/15 border-indigo-500/30 text-indigo-400'
-                    : 'bg-rose-500/15 border-rose-500/30 text-rose-400'
+                    ? 'bg-indigo-500/15 border-indigo-500/30 text-indigo-600 dark:text-indigo-400'
+                    : 'bg-rose-500/15 border-rose-500/30 text-rose-600 dark:text-rose-400'
                 }`}
               >
                 {isPlayerLastMatchCompleted(statusConfirmPlayer) ? (
@@ -2715,10 +3315,10 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   <Flag className="w-5 h-5" />
                 )}
               </div>
-              <h4 className="text-sm font-black text-white">
+              <h4 className="text-sm font-black text-slate-900 dark:text-white">
                 {statusConfirmPlayer.name} 선수 상태 해제
               </h4>
-              <p className="text-xs text-slate-300 leading-relaxed">
+              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                 {isPlayerLastMatchCompleted(statusConfirmPlayer)
                   ? '퇴장 상태를 해제하시겠습니까?'
                   : statusConfirmPlayer.specialStatus === 'resting'
@@ -2735,7 +3335,7 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
                   soundEffects.playRacketHit();
                   setStatusConfirmPlayer(null);
                 }}
-                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+                className="py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
               >
                 취소
               </button>

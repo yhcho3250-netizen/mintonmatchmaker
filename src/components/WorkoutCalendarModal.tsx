@@ -5,7 +5,7 @@ import {
   ChevronRight,
   X,
   RotateCcw,
-  Users,
+  User,
   Layers,
   History,
   LayoutGrid,
@@ -21,6 +21,7 @@ import {
   isWorkoutSnapshotNonEmpty,
 } from '../utils/workoutHistoryStorage';
 import { soundEffects } from '../utils/audio';
+import { useBackHandler } from '../utils/backHandler';
 
 interface WorkoutCalendarModalProps {
   isOpen: boolean;
@@ -49,6 +50,12 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
   const todayDateKey = formatDateKey(now);
   const cutoffDateKey = getOneMonthCutoffDateKey(now);
 
+  useBackHandler(() => {
+    if (!isOpen) return false;
+    onClose();
+    return true;
+  }, isOpen);
+
   // 현재 캘린더에 표시할 연/월 상태 및 선택된 날짜 상태
   const [viewYear, setViewYear] = useState<number>(() => now.getFullYear());
   const [viewMonth, setViewMonth] = useState<number>(() => now.getMonth()); // 0 ~ 11
@@ -72,6 +79,8 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
     const map: Record<string, DailyWorkoutRecord> = { ...workoutRecords };
     if (isWorkoutSnapshotNonEmpty(todayLiveRecord)) {
       map[todayDateKey] = todayLiveRecord;
+    } else {
+      delete map[todayDateKey];
     }
     return map;
   }, [workoutRecords, todayLiveRecord, todayDateKey]);
@@ -169,24 +178,24 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
   return (
     <div
       data-court-modal="true"
-      className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-150"
+      className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-4 bg-slate-100/85 dark:bg-slate-950/85 backdrop-blur-md animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-2xl max-h-[92vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+        className="relative w-full max-w-2xl max-h-[92vh] bg-white dark:bg-slate-900 border border-slate-300/80 dark:border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800 bg-slate-950/60 flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-950/60 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
               <CalendarIcon className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-bold text-white truncate">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
                 기록 캘린더
               </h2>
-              <p className="text-[11px] sm:text-xs text-slate-400 truncate">
+              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
                 최근 1개월 보관
               </p>
             </div>
@@ -203,7 +212,7 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 shadow-sm whitespace-nowrap ${
                 viewingWorkoutDate
                   ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 shadow-emerald-500/25 ring-2 ring-emerald-300/60'
-                  : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
+                  : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40'
               }`}
               title="캘린더로 켜졌던 이전 운동 기록을 닫고 오늘(당일) 운동 기록으로 이동합니다"
             >
@@ -214,7 +223,7 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+              className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
               aria-label="운동 기록 캘린더 닫기"
             >
               <X className="w-4 h-4" />
@@ -224,24 +233,24 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
 
         {/* Status Banner: 과거 운동 기록 열람 중일 때만 표시 (오늘 기록 실시간 저장 중 및 AM 04:00 자동 저장 · 1개월 보관 문구 숨김) */}
         {viewingWorkoutDate && (
-          <div className="px-4 sm:px-5 py-2 border-b bg-amber-500/15 border-amber-500/30 text-amber-200 flex items-center gap-1.5 text-xs shrink-0">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+          <div className="px-4 sm:px-5 py-2 border-b bg-amber-500/15 border-amber-500/30 text-amber-800 dark:text-amber-200 flex items-center gap-1.5 text-xs shrink-0">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <span className="font-semibold">
-              <strong className="text-amber-300 font-extrabold">{formatKoreanDateLabel(viewingWorkoutDate)}</strong> 기록 열람 중
+              <strong className="text-amber-700 dark:text-amber-300 font-extrabold">{formatKoreanDateLabel(viewingWorkoutDate)}</strong> 기록 열람 중
             </span>
           </div>
         )}
 
         {/* Fixed Month Selector Banner (상단 아래 고정 배너) */}
-        <div className="px-4 sm:px-6 py-2.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 sm:px-6 py-2.5 bg-white/95 dark:bg-slate-900/95 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
             onClick={handlePrevMonth}
             disabled={!canGoPrevMonth}
             className={`p-1.5 rounded-lg border transition-all flex items-center justify-center ${
               canGoPrevMonth
-                ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700 cursor-pointer active:scale-95'
-                : 'bg-slate-900/40 text-slate-600 border-slate-800/60 cursor-not-allowed'
+                ? 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 cursor-pointer active:scale-95'
+                : 'bg-white/40 dark:bg-slate-900/40 text-slate-600 border-slate-200/60 dark:border-slate-800/60 cursor-not-allowed'
             }`}
             title="이전 달 보기 (최근 1개월 내)"
           >
@@ -249,10 +258,10 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
           </button>
 
           <div className="text-center">
-            <div className="text-sm sm:text-base font-extrabold text-white">
+            <div className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
               {viewYear}년 {viewMonth + 1}월
             </div>
-            <div className="text-[10px] sm:text-[11px] text-slate-400 font-mono">
+            <div className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 font-mono">
               {cutoffDateKey} ~ {todayDateKey}
             </div>
           </div>
@@ -263,8 +272,8 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
             disabled={!canGoNextMonth}
             className={`p-1.5 rounded-lg border transition-all flex items-center justify-center ${
               canGoNextMonth
-                ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700 cursor-pointer active:scale-95'
-                : 'bg-slate-900/40 text-slate-600 border-slate-800/60 cursor-not-allowed'
+                ? 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700 cursor-pointer active:scale-95'
+                : 'bg-white/40 dark:bg-slate-900/40 text-slate-600 border-slate-200/60 dark:border-slate-800/60 cursor-not-allowed'
             }`}
             title="다음 달 보기"
           >
@@ -282,10 +291,10 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
                 key={w}
                 className={`py-1 ${
                   idx === 0
-                    ? 'text-rose-400'
+                    ? 'text-rose-600 dark:text-rose-400'
                     : idx === 6
-                    ? 'text-sky-400'
-                    : 'text-slate-400'
+                    ? 'text-sky-600 dark:text-sky-400'
+                    : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
                 {w}
@@ -333,14 +342,14 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
                   }}
                   className={`relative min-h-[52px] sm:min-h-[78px] py-1.5 px-1 sm:p-2 rounded-xl border text-center sm:text-left flex flex-col items-center sm:items-stretch justify-start sm:justify-between transition-all select-none ${
                     !isSelectable
-                      ? 'bg-transparent sm:bg-slate-950/30 border-transparent sm:border-slate-900 text-slate-600 opacity-40 cursor-not-allowed'
+                      ? 'bg-transparent sm:bg-slate-100/60 dark:sm:bg-slate-950/30 border-transparent sm:border-slate-200 dark:sm:border-slate-900 text-slate-400 dark:text-slate-600 opacity-50 dark:opacity-40 cursor-not-allowed'
                       : isCurrentlyActive
                       ? isToday
-                        ? 'bg-slate-900/60 sm:bg-emerald-500/20 border-emerald-400/70 sm:border-emerald-400 ring-1 sm:ring-2 ring-emerald-400/50 text-white cursor-pointer sm:shadow-md sm:shadow-emerald-500/10'
-                        : 'bg-amber-500/15 sm:bg-amber-500/20 border-amber-400/70 sm:border-amber-400 ring-1 sm:ring-2 ring-amber-400/50 text-white cursor-pointer shadow-md shadow-amber-500/10'
+                        ? 'bg-white/60 dark:bg-slate-900/60 sm:bg-emerald-500/15 dark:sm:bg-emerald-500/20 border-emerald-400/70 sm:border-emerald-400 ring-1 sm:ring-2 ring-emerald-400/50 text-slate-900 dark:text-white cursor-pointer sm:shadow-md sm:shadow-emerald-500/10'
+                        : 'bg-amber-500/15 sm:bg-amber-500/20 border-amber-400/70 sm:border-amber-400 ring-1 sm:ring-2 ring-amber-400/50 text-slate-900 dark:text-white cursor-pointer shadow-md shadow-amber-500/10'
                       : hasData
-                      ? 'bg-transparent sm:bg-slate-800/90 hover:bg-slate-800/60 sm:hover:bg-slate-800 border-transparent sm:border-emerald-500/40 sm:hover:border-emerald-400 text-slate-100 cursor-pointer active:scale-95'
-                      : 'bg-transparent sm:bg-slate-950/70 hover:bg-slate-800/40 sm:hover:bg-slate-800/60 border-transparent sm:border-slate-800 sm:hover:border-slate-700 text-slate-300 cursor-pointer active:scale-95'
+                      ? 'bg-transparent sm:bg-emerald-50/70 dark:sm:bg-slate-800/90 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 sm:hover:bg-emerald-100/80 dark:sm:hover:bg-slate-800 border-transparent sm:border-emerald-500/40 sm:hover:border-emerald-500 dark:sm:hover:border-emerald-400 text-slate-900 dark:text-slate-100 cursor-pointer active:scale-95'
+                      : 'bg-transparent sm:bg-slate-100/70 dark:sm:bg-slate-950/70 hover:bg-slate-200/40 dark:hover:bg-slate-800/40 sm:hover:bg-slate-200/70 dark:sm:hover:bg-slate-800/60 border-transparent sm:border-slate-200 dark:sm:border-slate-800 sm:hover:border-slate-300 dark:sm:hover:border-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer active:scale-95'
                   }`}
                   title={
                     !isSelectable
@@ -361,10 +370,10 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
                           : !isToday && isCurrentlyActive
                           ? 'bg-amber-400 text-slate-950 font-black'
                           : cell.dayOfWeek === 0
-                          ? 'text-rose-400'
+                          ? 'text-rose-600 dark:text-rose-400'
                           : cell.dayOfWeek === 6
-                          ? 'text-sky-400'
-                          : 'text-slate-200'
+                          ? 'text-sky-600 dark:text-sky-400'
+                          : 'text-slate-800 dark:text-slate-200'
                       }`}
                     >
                       {cell.dayNumber}
@@ -401,13 +410,13 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
                   {/* Desktop/Tablet Only (sm 이상): Workout Summary Badges (모바일에서는 참가자n명/대진 코트n 숨김) */}
                   {isSelectable && hasData ? (
                     <div className="hidden sm:block mt-1 space-y-0.5 w-full">
-                      <div className="px-1 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/30 text-[9px] sm:text-[10px] font-bold text-emerald-300 truncate leading-tight flex items-center justify-between">
+                      <div className="px-1 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/30 text-[9px] sm:text-[10px] font-bold text-emerald-700 dark:text-emerald-300 truncate leading-tight flex items-center justify-between">
                         <span>참가</span>
                         <span className="font-mono">{playerCount}명</span>
                       </div>
-                      <div className="px-1 py-0.5 rounded bg-slate-900/90 text-[9px] sm:text-[10px] font-semibold text-slate-300 truncate leading-tight flex items-center justify-between">
+                      <div className="px-1 py-0.5 rounded bg-white/90 dark:bg-slate-900/90 text-[9px] sm:text-[10px] font-semibold text-slate-700 dark:text-slate-300 truncate leading-tight flex items-center justify-between">
                         <span>대진</span>
-                        <span className="font-mono text-amber-300">
+                        <span className="font-mono text-amber-700 dark:text-amber-300">
                           {completedMatchCount > 0
                             ? `${completedMatchCount}게임`
                             : activeOrQueuedCount > 0
@@ -431,68 +440,68 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
           </div>
 
           {/* Active Date Summary Card */}
-          <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+          <div className="p-3.5 rounded-xl bg-slate-100/90 dark:bg-slate-950/90 border border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 <span
                   className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold ${
                     activeSelectedDateKey !== todayDateKey
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                      : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                      : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
                   }`}
                 >
                   {activeSelectedDateKey !== todayDateKey ? '선택된 과거 운동 기록' : '오늘 실시간 운동 기록'}
                 </span>
-                <span className="text-xs sm:text-sm font-bold text-white">
+                <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
                   {formatKoreanDateLabel(activeSelectedDateKey)}
                 </span>
               </div>
 
               {snoozeUntil && snoozeUntil > Date.now() && (
-                <span className="text-[11px] text-amber-300 font-semibold bg-amber-500/15 px-2 py-0.5 rounded border border-amber-500/30">
+                <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold bg-amber-500/15 px-2 py-0.5 rounded border border-amber-500/30">
                   04:00 초기화 알림 보류 중 ({new Date(snoozeUntil).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })} 재알림)
                 </span>
               )}
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-2">
-                <div className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
-                  <LayoutGrid className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <div className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
+                <div className="text-xs text-slate-700 dark:text-slate-300 font-semibold flex items-center gap-1.5">
+                  <LayoutGrid className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>코트 현황</span>
                 </div>
-                <div className="text-xs sm:text-sm font-extrabold text-white font-mono">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white font-mono">
                   {activeSelectedRecord?.courts?.length || 0}코트 / 진행{' '}
                   {activeSelectedRecord?.activeMatches?.length || 0}
                 </div>
               </div>
 
-              <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-2">
-                <div className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
-                  <Layers className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <div className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
+                <div className="text-xs text-slate-700 dark:text-slate-300 font-semibold flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                   <span>게임 목록</span>
                 </div>
-                <div className="text-xs sm:text-sm font-extrabold text-white font-mono">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white font-mono">
                   대기 {activeSelectedRecord?.queuedMatches?.length || 0}게임
                 </div>
               </div>
 
-              <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-2">
-                <div className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <div className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
+                <div className="text-xs text-slate-700 dark:text-slate-300 font-semibold flex items-center gap-1.5">
+                  <User className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
                   <span>참가자 명단</span>
                 </div>
-                <div className="text-xs sm:text-sm font-extrabold text-white font-mono">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white font-mono">
                   {activeSelectedRecord?.players?.length || 0}명
                 </div>
               </div>
 
-              <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-2">
-                <div className="text-xs text-slate-300 font-semibold flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+              <div className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
+                <div className="text-xs text-slate-700 dark:text-slate-300 font-semibold flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400 shrink-0" />
                   <span>대진 기록</span>
                 </div>
-                <div className="text-xs sm:text-sm font-extrabold text-white font-mono">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white font-mono">
                   {getCompletedMatchCount(activeSelectedRecord)}게임 완료
                 </div>
               </div>
@@ -501,7 +510,7 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-4 sm:px-5 py-3 border-t border-slate-800 bg-slate-950/90 flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-100/90 dark:bg-slate-950/90 flex items-center justify-between gap-2 flex-wrap shrink-0">
           {onTriggerFourAmPromptNow && snoozeUntil && snoozeUntil > Date.now() ? (
             <button
               type="button"
@@ -510,10 +519,10 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
                 onClose();
                 onTriggerFourAmPromptNow();
               }}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+              className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border border-amber-500/40 text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
               title="30분 보류 중인 오전 04:00 전체 초기화 알림을 지금 바로 실행합니다"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+              <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               <span>보류 중인 04:00 초기화 알림 열기</span>
             </button>
           ) : (
@@ -534,7 +543,7 @@ export const WorkoutCalendarModal: React.FC<WorkoutCalendarModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
             >
               닫기
             </button>

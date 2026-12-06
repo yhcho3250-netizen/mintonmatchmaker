@@ -96,7 +96,7 @@ export const ConeIcon: React.FC<ConeIconProps> = ({
           className={`text-xs font-bold ${
             isRed
               ? 'text-red-400'
-              : 'text-slate-400'
+              : 'text-slate-500 dark:text-slate-400'
           }`}
         >
           {isRed ? '우리클럽' : '다른클럽'}

@@ -24,10 +24,13 @@ export interface Player {
   hasRested?: boolean; // 부채꼴 메뉴 휴식(resting) 기능 사용 이력 여부
   restStartedAt?: number; // 휴식 시작 시각 (타임스탬프, 화면 비노출)
   restEndedAt?: number; // 휴식 해제 시각 (타임스탬프, 화면 비노출)
+  waitingSince?: number; // 대기 시간표 표시 기준 시각 (퇴장 해제, 재출석, 코트 복귀 등 표시 전용 - 매칭/등록순서 영향 없음)
   restStartGamesPlayed?: number; // 휴식 설정/해제 시점의 완료 게임 수 (해제 직후 연속 경기 투입 차단용)
   manualInterventionExempt?: boolean; // 선수교체, 대기열배정, 코트에배정 등 수동 배정/진행 관여 시 밀림 방지 플래그
   shuttlecockSubmitted?: boolean; // 콕제출 완료 여부
   partnerId?: string; // 파트너 선수 ID (같은 코트 우선 배정)
+  partnerColorId?: string; // 파트너 고유 배정 색상 ID (모든 페이지/메뉴 동일 색상 유지)
+  excludedPlayerIds?: string[]; // 매칭 제외 선수 ID 목록 (전체 회원 관리의 매칭 제외 설정과 자동 동기화, 같은 코트 배정 금지)
   lastPartnerId?: string; // 직전(이전) 배정 경기 함께 뛴 파트너 ID
   lastOpponentIds?: string[]; // 직전(이전) 배정 경기 상대팀 선수 ID 목록
   specialStatus?: 'resting' | 'lesson' | 'last_match' | 'exited'; // 'resting': 휴식중, 'lesson': 레슨중, 'last_match': 마지막판(막판), 'exited': 퇴장, undefined: 정상 대기/출전 가능
@@ -44,6 +47,7 @@ export interface MasterMember {
   gender: Gender;
   tier: Tier;
   registeredAt: number;
+  excludedMemberIds?: string[]; // 매칭 제외 대상 전체 회원 ID 목록 (상호 동기화, 날짜가 바뀌어도 영구 유지)
 }
 
 export interface MatchTeam {
@@ -120,10 +124,13 @@ export interface MatchRound {
   timestamp: number;
 }
 
-export type MatchmakingMode = 'random' | 'balanced' | 'mixed_preference' | 'doubles_only';
+export type MatchmakingMode = 'random' | 'balanced' | 'skill_first';
+
+export type GenderPriority = 'none' | 'same_gender_first' | 'mixed_first';
 
 export interface MatchOptions {
   mode: MatchmakingMode;
+  genderPriority?: GenderPriority;
   courtCount: number;
   avoidConsecutiveRests: boolean;
   avoidDuplicatePartners: boolean;
@@ -131,6 +138,153 @@ export interface MatchOptions {
   totalSessionMatches?: number;
   mixedSessionMatches?: number;
 }
+
+export const getEffectiveGenderPriority = (
+  options?: { mode?: string; genderPriority?: GenderPriority } | null
+): GenderPriority => {
+  if (
+    options?.genderPriority === 'none' ||
+    options?.genderPriority === 'same_gender_first' ||
+    options?.genderPriority === 'mixed_first'
+  ) {
+    return options.genderPriority;
+  }
+  if (options?.mode === 'doubles_only') return 'same_gender_first';
+  if (options?.mode === 'mixed_preference') return 'mixed_first';
+  return 'none';
+};
+
+export const normalizeMatchOptions = (
+  raw?: (Partial<Omit<MatchOptions, 'mode'>> & { mode?: string }) | null,
+  fallbackCourtCount: number = 2
+): MatchOptions => {
+  const rawMode = raw?.mode;
+  let mode: MatchmakingMode = 'balanced';
+  let migratedPriority: GenderPriority | undefined;
+
+  if (rawMode === 'random' || rawMode === 'balanced' || rawMode === 'skill_first') {
+    mode = rawMode;
+  } else if (rawMode === 'doubles_only') {
+    mode = 'balanced';
+    migratedPriority = 'same_gender_first';
+  } else if (rawMode === 'mixed_preference') {
+    mode = 'balanced';
+    migratedPriority = 'mixed_first';
+  }
+
+  const genderPriority: GenderPriority =
+    raw?.genderPriority === 'none' ||
+    raw?.genderPriority === 'same_gender_first' ||
+    raw?.genderPriority === 'mixed_first'
+      ? raw.genderPriority
+      : migratedPriority ?? 'none';
+
+  return {
+    mode,
+    genderPriority,
+    courtCount: typeof raw?.courtCount === 'number' ? raw.courtCount : fallbackCourtCount,
+    avoidConsecutiveRests: raw?.avoidConsecutiveRests ?? true,
+    avoidDuplicatePartners: raw?.avoidDuplicatePartners ?? true,
+    ...(typeof raw?.totalSessionMatches === 'number'
+      ? { totalSessionMatches: raw.totalSessionMatches }
+      : {}),
+    ...(typeof raw?.mixedSessionMatches === 'number'
+      ? { mixedSessionMatches: raw.mixedSessionMatches }
+      : {}),
+  };
+};
+
+export const GUEST_DEFAULT_MATCH_OPTIONS: MatchOptions = {
+  mode: 'balanced',
+  genderPriority: 'none',
+  courtCount: 2,
+  avoidConsecutiveRests: false,
+  avoidDuplicatePartners: false,
+};
+
+/**
+ * 비로그인(게스트) 상태에서는 회원 전용 복식 조 편성 옵션(완전랜덤, 실력우선, 복식우선, 혼복우선,
+ * 직전 경기 휴식자 우선 출전, 이전 배정 경기와 중복 방지)을 잠금 상태(실력 밸런스 + 미선택 + 비체크)로 강제 적용합니다.
+ * 로그인 상태에서는 회원 DB에 저장된 옵션을 그대로 유지합니다.
+ */
+export const enforceGuestMatchOptions = (
+  raw: (Partial<Omit<MatchOptions, 'mode'>> & { mode?: string }) | null | undefined,
+  isLoggedIn: boolean,
+  fallbackCourtCount: number = 2
+): MatchOptions => {
+  const normalized = normalizeMatchOptions(raw, fallbackCourtCount);
+  if (isLoggedIn) return normalized;
+  return {
+    ...normalized,
+    mode: 'balanced',
+    genderPriority: 'none',
+    avoidConsecutiveRests: false,
+    avoidDuplicatePartners: false,
+  };
+};
+
+export const formatMatchOptionLabels = (
+  options?: {
+    mode?: string;
+    genderPriority?: GenderPriority;
+    avoidConsecutiveRests?: boolean;
+    avoidDuplicatePartners?: boolean;
+  } | null
+): {
+  mode: MatchmakingMode;
+  genderPriority: GenderPriority;
+  avoidConsecutiveRests: boolean;
+  avoidDuplicatePartners: boolean;
+  modeLabel: string;
+  modeShortLabel: string;
+  genderPriorityLabel: string | null;
+  detailFlagsLabel: string | null;
+  fullLabel: string;
+  fullTooltipLabel: string;
+  shortCombinedLabel: string;
+} => {
+  const normalized = normalizeMatchOptions(options);
+  const mode = normalized.mode;
+  const genderPriority = normalized.genderPriority ?? 'none';
+  const avoidConsecutiveRests = normalized.avoidConsecutiveRests;
+  const avoidDuplicatePartners = normalized.avoidDuplicatePartners;
+
+  const modeLabel =
+    mode === 'random' ? '완전 랜덤' : mode === 'skill_first' ? '실력 우선' : '실력 밸런스';
+  const modeShortLabel =
+    mode === 'random' ? '완전랜덤' : mode === 'skill_first' ? '실력우선' : '실력밸런스';
+  const genderPriorityLabel =
+    genderPriority === 'same_gender_first'
+      ? '복식우선'
+      : genderPriority === 'mixed_first'
+      ? '혼복우선'
+      : null;
+
+  const activeFlags: string[] = [];
+  if (avoidConsecutiveRests) activeFlags.push('휴식자 우선');
+  if (avoidDuplicatePartners) activeFlags.push('중복 방지');
+  const detailFlagsLabel = activeFlags.length > 0 ? activeFlags.join(' · ') : null;
+
+  const fullLabel = genderPriorityLabel ? `${modeLabel} · ${genderPriorityLabel}` : modeLabel;
+  const fullTooltipLabel = detailFlagsLabel ? `${fullLabel} · ${detailFlagsLabel}` : fullLabel;
+  const shortCombinedLabel = genderPriorityLabel
+    ? `${modeShortLabel}·${genderPriority === 'same_gender_first' ? '복식' : '혼복'}`
+    : modeShortLabel;
+
+  return {
+    mode,
+    genderPriority,
+    avoidConsecutiveRests,
+    avoidDuplicatePartners,
+    modeLabel,
+    modeShortLabel,
+    genderPriorityLabel,
+    detailFlagsLabel,
+    fullLabel,
+    fullTooltipLabel,
+    shortCombinedLabel,
+  };
+};
 
 export const TIER_SCORES: Record<Tier, number> = {
   S: 6,
@@ -142,12 +296,12 @@ export const TIER_SCORES: Record<Tier, number> = {
 };
 
 export const TIER_LABELS: Record<Tier, { label: string; short: string; color: string; bg: string }> = {
-  S: { label: 'S조', short: 'S조', color: 'text-rose-400', bg: 'bg-rose-500/15 border-rose-400/40' },
-  A: { label: 'A조', short: 'A조', color: 'text-amber-400', bg: 'bg-amber-400/10 border-amber-400/30' },
-  B: { label: 'B조', short: 'B조', color: 'text-emerald-400', bg: 'bg-emerald-400/10 border-emerald-400/30' },
-  C: { label: 'C조', short: 'C조', color: 'text-sky-400', bg: 'bg-sky-400/10 border-sky-400/30' },
-  D: { label: 'D조', short: 'D조', color: 'text-indigo-400', bg: 'bg-indigo-400/10 border-indigo-400/30' },
-  Beginner: { label: 'E조', short: 'E조', color: 'text-purple-400', bg: 'bg-purple-400/10 border-purple-400/30' },
+  S: { label: 'S조', short: 'S조', color: 'text-rose-600 dark:text-rose-400', bg: 'bg-rose-500/15 border-rose-400/40' },
+  A: { label: 'A조', short: 'A조', color: 'text-amber-600 dark:text-amber-400', bg: 'bg-amber-400/10 border-amber-400/30' },
+  B: { label: 'B조', short: 'B조', color: 'text-emerald-600 dark:text-emerald-400', bg: 'bg-emerald-400/10 border-emerald-400/30' },
+  C: { label: 'C조', short: 'C조', color: 'text-sky-600 dark:text-sky-400', bg: 'bg-sky-400/10 border-sky-400/30' },
+  D: { label: 'D조', short: 'D조', color: 'text-indigo-600 dark:text-indigo-400', bg: 'bg-indigo-400/10 border-indigo-400/30' },
+  Beginner: { label: 'E조', short: 'E조', color: 'text-purple-600 dark:text-purple-400', bg: 'bg-purple-400/10 border-purple-400/30' },
 };
 
 export interface SwapSelection {

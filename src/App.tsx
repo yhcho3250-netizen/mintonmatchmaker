@@ -17,6 +17,7 @@ import {
   rotateQueueToFirstRedCone,
   isPlayerLastMatchCompleted,
   keepSpecialMatchesAtBottom,
+  enforceGuestMatchOptions,
 } from './types';
 import { INITIAL_SAMPLE_PLAYERS } from './utils/sampleData';
 import {
@@ -38,6 +39,17 @@ import {
   recalculateRelativeLateOffsets,
   recordFormedMatchTierPattern,
 } from './utils/matchmaker';
+import {
+  HEARTBEAT_INTERVAL_MS,
+  initializeWaitingClockOnBoot,
+  setWaitingClockScope,
+  recordWaitingClockHeartbeat,
+  markWaitingClockBackground,
+  handleWaitingClockResume,
+  reconcileWaitingClockWithSession,
+  clearWaitingClockState,
+  computeSessionLatestActivityAt,
+} from './utils/waitingClock';
 import { soundEffects } from './utils/audio';
 import { generateRandom24Players } from './utils/sampleData';
 import { AlertCircle, AlertTriangle, Check, Calendar, RotateCcw } from 'lucide-react';
@@ -52,6 +64,47 @@ import { CreateCourtConfirmModal } from './components/CreateCourtConfirmModal';
 import { AssignQueueModal } from './components/AssignQueueModal';
 import { WorkoutCalendarModal } from './components/WorkoutCalendarModal';
 import { FourAmResetModal } from './components/FourAmResetModal';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from './lib/firebase';
+import { LoginModal } from './components/LoginModal';
+import { ApkGoogleAuthBridge } from './components/ApkGoogleAuthBridge';
+import { AdminDbModal } from './components/AdminDbModal';
+import { QrLiveShareModal } from './components/QrLiveShareModal';
+import { LiveBoardView } from './components/LiveBoardView';
+import { AccountVoiceAnnouncementSync } from './components/AccountVoiceAnnouncementSync';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  COURT_ASSIGN_HIGHLIGHT_DURATION_MS,
+  buildCourtMatchAssignmentSignature,
+  clearAllCourtAssignHighlights,
+  clearCourtAssignHighlight,
+  hasAnyAssignedPlayer,
+  triggerCourtAssignHighlight,
+} from './utils/courtHighlight';
+import { getServerNow, initServerClockAutoSync } from './utils/serverClock';
+import {
+  AuthUser,
+  canAccessFirebaseAdminDb,
+  getStoredAuthUser,
+  initializeAuthSessionOnAppBoot,
+  isFirestoreQuotaExceeded,
+  isLocalAccountId,
+  resetFirestoreQuotaCooldown,
+  restoreAutoLoginSessionOnBoot,
+  resumePendingApkGoogleAuthOnBoot,
+  markAuthSessionUnloading,
+  clearSessionUnloadMarker,
+  clearAuthSession,
+  fetchUserCloudData,
+  pushUserCloudData,
+  patchUserCloudData,
+  broadcastAccountDelta,
+  subscribeUserCloudStream,
+  type RemoteSyncPayload,
+  refreshAuthUserProfile,
+  refreshActiveAuthTabHeartbeat,
+  hasOtherActiveAuthTabs,
+} from './utils/authStorage';
 import {
   DailyWorkoutRecord,
   FourAmResetState,
@@ -59,6 +112,7 @@ import {
   parseDateKey,
   formatKoreanDateLabel,
   getYesterdayDateKey,
+  getOneMonthCutoffDateKey,
   getLatestFourAmBoundaryKey,
   getArchiveDateForBoundaryKey,
   getFourAmTimestampForBoundaryKey,
@@ -97,6 +151,11 @@ import {
   isTestPlayer,
 } from './utils/masterMemberStorage';
 import {
+  syncPlayerExclusionsWithMasterMembers,
+  getExcludedPairsInGroup,
+  formatExcludedPairsMessage,
+} from './utils/exclusionUtils';
+import {
   DEVICE_STORAGE_KEYS,
   getDeviceStorageItem,
   setDeviceStorageItem,
@@ -104,8 +163,18 @@ import {
   markKeysAsExplicitlyReset,
   initializeDeviceStorage,
   subscribeDeviceStorageHydration,
+  subscribeDeviceStorageChange,
   isDeviceStorageHydrated,
+  getDeviceStorageSnapshot,
+  applyDeviceStorageSnapshot,
+  applyDeviceStorageDelta,
+  resetLocalStorageForGuestSession,
+  resetMemoryOnlyForGuestSession,
+  runWithoutCloudChangeNotifications,
 } from './utils/deviceStorage';
+import { useAppTheme } from './utils/themeStorage';
+import { BackHandler, useBackHandler } from './utils/backHandler';
+import { dismissAppLaunchSplash } from './utils/launchSplash';
 
 const LOCAL_STORAGE_KEY_PLAYERS = DEVICE_STORAGE_KEYS.PLAYERS;
 const LOCAL_STORAGE_KEY_MATCHES = DEVICE_STORAGE_KEYS.MATCHES;
@@ -116,19 +185,145 @@ const LOCAL_STORAGE_KEY_NAME = DEVICE_STORAGE_KEYS.MEETUP_NAME;
 const LOCAL_STORAGE_KEY_COURTS = DEVICE_STORAGE_KEYS.COURTS;
 
 export default function App() {
-  // Navigation
+  useAppTheme();
+  useEffect(() => {
+    dismissAppLaunchSplash();
+  }, []);
+  const apkAuthSessionId = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('apk_google_auth');
+    if (raw && /^apk_[A-Za-z0-9_-]{8,96}$/.test(raw.trim())) {
+      return raw.trim();
+    }
+    return null;
+  }, []);
+
+  const liveShareCode = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('return_login') === '1') return null;
+    const raw = params.get('live');
+    if (raw && /^[A-Za-z0-9_-]{12,64}$/.test(raw.trim())) {
+      return raw.trim();
+    }
+    return null;
+  }, []);
+
+  if (apkAuthSessionId) {
+    return <ApkGoogleAuthBridge sessionId={apkAuthSessionId} />;
+  }
+
+  if (liveShareCode) {
+    return <LiveBoardView shareCode={liveShareCode} />;
+  }
+
+  return <OrganizerApp />;
+}
+
+function OrganizerApp() {
+  // Navigation & Hardware Back Button Stack
   const [activeTab, setActiveTab] = useState<ActiveTab>('courts');
+  const tabHistoryRef = useRef<ActiveTab[]>([]);
+  const [showExitConfirmModal, setShowExitConfirmModal] = useState<boolean>(false);
   const [appAlertMessage, setAppAlertMessage] = useState<string | null>(null);
+  const [showLoginModal, setShowLoginModal] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('return_login') === '1';
+  });
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() =>
+    initializeAuthSessionOnAppBoot(({ otherTabsActive }) => {
+      if (otherTabsActive) {
+        resetMemoryOnlyForGuestSession();
+      } else {
+        resetLocalStorageForGuestSession();
+      }
+    })
+  );
+  const [showAdminDbModal, setShowAdminDbModal] = useState<boolean>(false);
+  const [showQrModal, setShowQrModal] = useState<boolean>(false);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('return_login') === '1') {
+      setShowQrModal(false);
+      setShowAdminDbModal(false);
+      setShowLoginModal(true);
+      params.delete('return_login');
+      const nextSearch = params.toString();
+      const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl || '/');
+    }
+  }, []);
+  const [isFirebaseAuthAdmin, setIsFirebaseAuthAdmin] = useState<boolean>(() =>
+    canAccessFirebaseAdminDb()
+  );
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, () => {
+      setIsFirebaseAuthAdmin(canAccessFirebaseAdminDb());
+    });
+    return () => unsub();
+  }, []);
+  const [pendingNotRegisteredGooglePrompt, setPendingNotRegisteredGooglePrompt] =
+    useState<boolean>(false);
+  const handlePendingApprovalNotice = useCallback((message?: string) => {
+    setShowLoginModal(false);
+    setShowAdminDbModal(false);
+    setShowQrModal(false);
+    tabHistoryRef.current = [];
+    setActiveTab('courts');
+    soundEffects.playScorePoint();
+    setAppAlertMessage(message || '관리자의 승인후 이용 가능 합니다.');
+  }, []);
+  const handleRegistrationComplete = useCallback(() => {
+    setShowLoginModal(false);
+    setShowAdminDbModal(false);
+    setShowQrModal(false);
+    tabHistoryRef.current = [];
+    setActiveTab('courts');
+  }, []);
+  useEffect(() => {
+    void resumePendingApkGoogleAuthOnBoot(
+      (resumedUser) => {
+        setAuthUser(resumedUser);
+        setIsFirebaseAuthAdmin(canAccessFirebaseAdminDb());
+        setShowLoginModal(false);
+      },
+      (pendingMsg) => {
+        handlePendingApprovalNotice(pendingMsg);
+      },
+      () => {
+        setPendingNotRegisteredGooglePrompt(true);
+        setShowLoginModal(true);
+      }
+    );
+  }, [handlePendingApprovalNotice]);
+  const isFirebaseAdmin = Boolean(authUser) && isFirebaseAuthAdmin;
+  const isRegularLoggedIn = Boolean(authUser);
+  const handleShowLoginRequiredAlert = useCallback(() => {
+    soundEffects.playScorePoint();
+    setAppAlertMessage('로그인 후 이용할 수 있습니다.');
+  }, []);
+  const [hydratedCloudUserId, setHydratedCloudUserId] = useState<string | null>(null);
+  const isCloudSessionHydrating = isRegularLoggedIn && hydratedCloudUserId !== authUser?.id;
 
   // Master Members State (기기 내부 로컬 저장소 영구 보존 & 전 메뉴 실시간 연동)
   const [masterMembers, setMasterMembers] = useState<MasterMember[]>(() =>
     loadMasterMembersFromStorage()
   );
+  const allowEmptyMasterMembersRef = useRef<boolean>(false);
 
-  const handleUpdateMasterMembers = useCallback((updated: MasterMember[]) => {
-    setMasterMembers(updated);
-    saveMasterMembersToStorage(updated);
-  }, []);
+  const handleUpdateMasterMembers = useCallback(
+    (updated: MasterMember[]) => {
+      if (updated.length === 0 && isRegularLoggedIn && !isCloudSessionHydrating) {
+        allowEmptyMasterMembersRef.current = true;
+      } else if (updated.length > 0) {
+        allowEmptyMasterMembersRef.current = false;
+      }
+      setMasterMembers(updated);
+      saveMasterMembersToStorage(updated);
+    },
+    [isRegularLoggedIn, isCloudSessionHydrating]
+  );
 
   // Meetup & Session State
   const [meetupName, setMeetupName] = useState<string>(() => {
@@ -165,7 +360,8 @@ export default function App() {
       try {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          const now = Date.now();
+          initServerClockAutoSync();
+          const now = getServerNow();
           return parsed.map((c: CourtInfo) => ({
             ...c,
             name: formatCourtName(extractCourtNumberLabel(c.name, c.courtNumber)),
@@ -183,26 +379,17 @@ export default function App() {
 
   // Matchmaking Options (Points to win removed)
   const [options, setOptions] = useState<MatchOptions>(() => {
+    const isInitiallyLoggedIn = Boolean(getStoredAuthUser());
     const saved = getDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS);
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        return {
-          mode: parsed.mode || 'balanced',
-          courtCount: typeof parsed.courtCount === 'number' ? parsed.courtCount : 2,
-          avoidConsecutiveRests: parsed.avoidConsecutiveRests ?? true,
-          avoidDuplicatePartners: parsed.avoidDuplicatePartners ?? true,
-        };
+        return enforceGuestMatchOptions(parsed, isInitiallyLoggedIn, 2);
       } catch {
         // default
       }
     }
-    return {
-      mode: 'balanced',
-      courtCount: 2,
-      avoidConsecutiveRests: true,
-      avoidDuplicatePartners: true,
-    };
+    return enforceGuestMatchOptions(undefined, isInitiallyLoggedIn, 2);
   });
 
   // Active Matches currently playing on courts
@@ -212,7 +399,7 @@ export default function App() {
       try {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          const now = Date.now();
+          const now = getServerNow();
           return parsed.map((m: CourtMatch) => ({
             ...m,
             startedAt: m.startedAt || now,
@@ -258,6 +445,24 @@ export default function App() {
 
   // Modals & Swapping
   const [resetEpoch, setResetEpoch] = useState(0);
+  useEffect(() => {
+    void restoreAutoLoginSessionOnBoot(
+      (restoredUser) => {
+        setAuthUser(restoredUser);
+        setIsFirebaseAuthAdmin(canAccessFirebaseAdminDb());
+        setShowLoginModal(false);
+      },
+      ({ otherTabsActive, hadDirtyFlag }) => {
+        if (otherTabsActive) {
+          resetMemoryOnlyForGuestSession();
+          setResetEpoch((prev) => prev + 1);
+        } else if (hadDirtyFlag) {
+          resetLocalStorageForGuestSession();
+          setResetEpoch((prev) => prev + 1);
+        }
+      }
+    );
+  }, []);
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [showResetModal, setShowResetModal] = useState(false);
   const [showCreateCourtConfirmModal, setShowCreateCourtConfirmModal] = useState(false);
@@ -291,24 +496,29 @@ export default function App() {
   const [fourAmRemainingSeconds, setFourAmRemainingSeconds] = useState<number>(180);
   const lastObservedBoundaryKeyRef = useRef<string>(getLatestFourAmBoundaryKey(new Date()));
 
-  // Sync to Device Internal Local Storage
+  // Sync to Device Internal Local Storage (로그인 계정 클라우드 복원 중에는 빈 초기 상태로 로컬 저장소 덮어쓰기 차단)
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(players));
   }, [players]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_COURTS, JSON.stringify(courts));
   }, [courts]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_MATCHES, JSON.stringify(activeMatches));
   }, [activeMatches]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_QUEUED, JSON.stringify(queuedMatches));
   }, [queuedMatches]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_HISTORY, JSON.stringify(roundHistory));
 
     // Synchronize and backfill partnerHistory and lastPartnerId from past roundHistory
@@ -377,10 +587,12 @@ export default function App() {
   }, [roundHistory]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(options));
   }, [options]);
 
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     setDeviceStorageItem(LOCAL_STORAGE_KEY_NAME, meetupName);
   }, [meetupName]);
 
@@ -416,6 +628,7 @@ export default function App() {
         }
       }
 
+      let latestPlayersList: Player[] | null = null;
       if (LOCAL_STORAGE_KEY_PLAYERS in restoredKeys) {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_PLAYERS]);
@@ -424,9 +637,12 @@ export default function App() {
               restoredMembersList && restoredMembersList.length > 0
                 ? reconcilePlayersWithMasterMembers(parsed, restoredMembersList).updatedPlayers
                 : parsed;
+            latestPlayersList = finalPlayers;
             setPlayers(finalPlayers);
             if (finalPlayers !== parsed) {
-              setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(finalPlayers));
+              runWithoutCloudChangeNotifications(() => {
+                setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(finalPlayers));
+              });
             }
           }
         } catch {
@@ -439,7 +655,13 @@ export default function App() {
             prev,
             membersToSync
           );
-          return hasChanges ? updatedPlayers : prev;
+          if (hasChanges) {
+            runWithoutCloudChangeNotifications(() => {
+              setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(updatedPlayers));
+            });
+            return updatedPlayers;
+          }
+          return prev;
         });
       }
 
@@ -447,37 +669,50 @@ export default function App() {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_COURTS]);
           if (Array.isArray(parsed)) {
-            const now = Date.now();
-            setCourts(
-              parsed.map((c: CourtInfo) => ({
-                ...c,
-                name: formatCourtName(extractCourtNumberLabel(c.name, c.courtNumber)),
-                cones: getNormalizedTurnQueue(c.cones || [], c.currentConeIndex || 0),
-                currentConeIndex: 0,
-                turnStartedAt: c.turnStartedAt || now,
-              }))
-            );
+            const now = getServerNow();
+            const normalizedCourts = parsed.map((c: CourtInfo) => ({
+              ...c,
+              name: formatCourtName(extractCourtNumberLabel(c.name, c.courtNumber)),
+              cones: getNormalizedTurnQueue(c.cones || [], c.currentConeIndex || 0),
+              currentConeIndex: 0,
+              turnStartedAt: c.turnStartedAt || now,
+            }));
+            setCourts(normalizedCourts);
+            runWithoutCloudChangeNotifications(() => {
+              setDeviceStorageItem(LOCAL_STORAGE_KEY_COURTS, JSON.stringify(normalizedCourts));
+            });
           }
         } catch {
           // ignore
         }
       }
+
+      let latestActiveMatches: CourtMatch[] | null = null;
       if (LOCAL_STORAGE_KEY_MATCHES in restoredKeys) {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_MATCHES]);
-          if (Array.isArray(parsed)) setActiveMatches(parsed);
+          if (Array.isArray(parsed)) {
+            latestActiveMatches = parsed;
+            setActiveMatches(parsed);
+          }
         } catch {
           // ignore
         }
       }
+
+      let latestQueuedMatches: CourtMatch[] | null = null;
       if (LOCAL_STORAGE_KEY_QUEUED in restoredKeys) {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_QUEUED]);
-          if (Array.isArray(parsed)) setQueuedMatches(parsed);
+          if (Array.isArray(parsed)) {
+            latestQueuedMatches = parsed;
+            setQueuedMatches(parsed);
+          }
         } catch {
           // ignore
         }
       }
+
       if (LOCAL_STORAGE_KEY_HISTORY in restoredKeys) {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_HISTORY]);
@@ -490,10 +725,17 @@ export default function App() {
         try {
           const parsed = JSON.parse(restoredKeys[LOCAL_STORAGE_KEY_OPTIONS]);
           if (parsed && typeof parsed === 'object') {
-            setOptions((prev) => ({
-              ...prev,
-              ...parsed,
-            }));
+            setOptions((prev) => {
+              const merged = enforceGuestMatchOptions(
+                { ...prev, ...parsed },
+                Boolean(getStoredAuthUser()),
+                prev.courtCount
+              );
+              runWithoutCloudChangeNotifications(() => {
+                setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(merged));
+              });
+              return merged;
+            });
           }
         } catch {
           // ignore
@@ -517,7 +759,9 @@ export default function App() {
                 updatedPlayers.forEach((p) => {
                   nextArchive[p.id] = p;
                 });
-                saveArchivedPlayersToStorage(nextArchive);
+                runWithoutCloudChangeNotifications(() => {
+                  saveArchivedPlayersToStorage(nextArchive);
+                });
                 setArchivedPlayers(nextArchive);
               } else {
                 setArchivedPlayers(parsed);
@@ -542,34 +786,106 @@ export default function App() {
           updatedPlayers.forEach((p) => {
             nextArchive[p.id] = p;
           });
-          saveArchivedPlayersToStorage(nextArchive);
+          runWithoutCloudChangeNotifications(() => {
+            saveArchivedPlayersToStorage(nextArchive);
+          });
           return nextArchive;
         });
       }
 
       if (DEVICE_STORAGE_KEYS.WORKOUT_RECORDS in restoredKeys) {
-        setWorkoutRecords(loadWorkoutRecords());
+        runWithoutCloudChangeNotifications(() => {
+          setWorkoutRecords(loadWorkoutRecords());
+        });
       }
       if (DEVICE_STORAGE_KEYS.VIEWING_WORKOUT_DATE in restoredKeys) {
-        setViewingWorkoutDate(loadViewingWorkoutDate());
+        runWithoutCloudChangeNotifications(() => {
+          setViewingWorkoutDate(loadViewingWorkoutDate());
+        });
       }
       if (DEVICE_STORAGE_KEYS.FOUR_AM_STATE in restoredKeys) {
-        const loadedFourAm = loadFourAmState();
-        setFourAmState(loadedFourAm);
-        setIsFourAmModalOpen(
-          Boolean(loadedFourAm.modalExpiresAt && loadedFourAm.modalExpiresAt > Date.now())
-        );
+        runWithoutCloudChangeNotifications(() => {
+          const loadedFourAm = loadFourAmState();
+          setFourAmState(loadedFourAm);
+          setIsFourAmModalOpen(
+            Boolean(loadedFourAm.modalExpiresAt && loadedFourAm.modalExpiresAt > Date.now())
+          );
+        });
       }
 
-      if (
-        LOCAL_STORAGE_KEY_PLAYERS in restoredKeys ||
-        LOCAL_STORAGE_KEY_MATCHES in restoredKeys ||
-        LOCAL_STORAGE_KEY_QUEUED in restoredKeys
-      ) {
-        setSelectedSwap(null);
-        setSelectedBenchPlayerIds([]);
-        setGameListSwapSelection(null);
-        setConflictMatchTargetCourts({});
+      // 원격 업데이트 시 현재 사용자가 선택 중인 항목이 여전히 유효하면 유지하고, 사라진 항목만 안전하게 정리
+      if (latestPlayersList || latestActiveMatches) {
+        const validPlayerIds = latestPlayersList
+          ? new Set(latestPlayersList.map((p) => p.id))
+          : null;
+        const activePlayerIds = latestActiveMatches
+          ? new Set(
+              latestActiveMatches.flatMap((m) => [
+                m.teamA.player1Id,
+                m.teamA.player2Id,
+                m.teamB.player1Id,
+                m.teamB.player2Id,
+              ])
+            )
+          : null;
+        setSelectedBenchPlayerIds((prev) => {
+          if (prev.length === 0) return prev;
+          const filtered = prev.filter((id) => {
+            if (validPlayerIds && !validPlayerIds.has(id)) return false;
+            if (activePlayerIds && activePlayerIds.has(id)) return false;
+            return true;
+          });
+          return filtered.length === prev.length ? prev : filtered;
+        });
+      }
+
+      if (latestActiveMatches || latestPlayersList) {
+        const activeMatchIds = latestActiveMatches
+          ? new Set(latestActiveMatches.map((m) => m.id))
+          : null;
+        const validPlayerIds = latestPlayersList
+          ? new Set(latestPlayersList.map((p) => p.id))
+          : null;
+        setSelectedSwap((prev) => {
+          if (!prev) return null;
+          if (validPlayerIds && prev.playerId && !validPlayerIds.has(prev.playerId)) {
+            return null;
+          }
+          if (
+            prev.source === 'court' &&
+            activeMatchIds &&
+            prev.matchId &&
+            !activeMatchIds.has(prev.matchId)
+          ) {
+            return null;
+          }
+          return prev;
+        });
+      }
+
+      if (latestQueuedMatches || latestActiveMatches) {
+        const queuedMatchIds = latestQueuedMatches
+          ? new Set(latestQueuedMatches.map((m) => m.id))
+          : null;
+        const activeMatchIds = latestActiveMatches
+          ? new Set(latestActiveMatches.map((m) => m.id))
+          : null;
+        setGameListSwapSelection((prev) => {
+          if (!prev) return null;
+          if (prev.type === 'queued' && queuedMatchIds && !queuedMatchIds.has(prev.matchId)) {
+            return null;
+          }
+          if (prev.type === 'active' && activeMatchIds && !activeMatchIds.has(prev.matchId)) {
+            return null;
+          }
+          return prev;
+        });
+        if (queuedMatchIds) {
+          setConflictMatchTargetCourts((prev) => {
+            const entries = Object.entries(prev).filter(([mid]) => queuedMatchIds.has(mid));
+            return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+          });
+        }
       }
     };
 
@@ -580,8 +896,954 @@ export default function App() {
     };
   }, []);
 
-  // 실시간 운동 기록 동기화 저장 (당일 날짜 또는 현재 캘린더에서 켜둔 날짜의 코트현황/게임목록/참가자명단/대진기록 실시간 저장 + 1달 이전 기록 자동 삭제)
+  // 로그인한 회원 아이디별 초저지연 멀티 기기 실시간 동기화 (40ms 실시간 델타 릴레이 + 250~350ms 영구 DB 저장 + SSE + BroadcastChannel)
+  const cloudSyncReadyRef = useRef<boolean>(false);
+  const pendingCloudSyncTimerRef = useRef<number | null>(null);
+  const durableMaxWaitTimerRef = useRef<number | null>(null);
+  const pendingRelayTimerRef = useRef<number | null>(null);
+  const pendingRelayKeysRef = useRef<Set<string>>(new Set());
+  const hasDirtyCloudChangesRef = useRef<boolean>(false);
+  const dirtyKeyRevisionsRef = useRef<Map<string, number>>(new Map());
+  const inFlightSyncPromiseRef = useRef<Promise<{ ok: boolean; offline?: boolean }> | null>(null);
+  const needsResyncAfterFlightRef = useRef<boolean>(false);
+  const syncRevisionRef = useRef<number>(0);
+  const lastServerVersionRef = useRef<number>(0);
+  const lastProfileUpdatedAtRef = useRef<number>(0);
+  const consecutivePushFailuresRef = useRef<number>(0);
+  const nextPushRetryAtRef = useRef<number>(0);
+
+  const applyAuthoritativeRemoteState = useCallback(
+    (
+      serverVersion: number,
+      remoteData: Record<string, string>,
+      options?: { forceNotifyAll?: boolean; allowSameVersion?: boolean }
+    ) => {
+      if (
+        !options?.forceNotifyAll &&
+        !options?.allowSameVersion &&
+        serverVersion > 0 &&
+        serverVersion <= lastServerVersionRef.current
+      ) {
+        return;
+      }
+      if (serverVersion > lastServerVersionRef.current) {
+        lastServerVersionRef.current = serverVersion;
+      }
+      const skipKeys = options?.forceNotifyAll
+        ? undefined
+        : dirtyKeyRevisionsRef.current.size > 0
+          ? new Set(dirtyKeyRevisionsRef.current.keys())
+          : undefined;
+      if (
+        remoteData[DEVICE_STORAGE_KEYS.MASTER_MEMBERS] &&
+        remoteData[DEVICE_STORAGE_KEYS.MASTER_MEMBERS] !== '[]'
+      ) {
+        allowEmptyMasterMembersRef.current = false;
+      }
+      applyDeviceStorageSnapshot(remoteData, {
+        replaceMissingWithEmpty: true,
+        skipKeys,
+        forceNotifyAll: Boolean(options?.forceNotifyAll),
+      });
+    },
+    []
+  );
+
+  const applyRemoteSyncPayload = useCallback(
+    (payload: RemoteSyncPayload) => {
+      if (payload.mode === 'delta') {
+        const patch = payload.patch || payload.data || {};
+        const deletedKeys = payload.deletedKeys || [];
+        if (Object.keys(patch).length === 0 && deletedKeys.length === 0) {
+          return;
+        }
+        if (payload.version > lastServerVersionRef.current) {
+          lastServerVersionRef.current = payload.version;
+        }
+        const skipKeys =
+          dirtyKeyRevisionsRef.current.size > 0
+            ? new Set(dirtyKeyRevisionsRef.current.keys())
+            : undefined;
+        if (
+          patch[DEVICE_STORAGE_KEYS.MASTER_MEMBERS] &&
+          patch[DEVICE_STORAGE_KEYS.MASTER_MEMBERS] !== '[]'
+        ) {
+          allowEmptyMasterMembersRef.current = false;
+        }
+        applyDeviceStorageDelta(patch, deletedKeys, { skipKeys });
+        return;
+      }
+      applyAuthoritativeRemoteState(payload.version, payload.data, {
+        allowSameVersion: payload.allowSameVersion,
+      });
+    },
+    [applyAuthoritativeRemoteState]
+  );
+
+  const runSerializedCloudPush = useCallback(
+    (userId: string): Promise<{ ok: boolean; offline?: boolean }> => {
+      if (isFirestoreQuotaExceeded()) {
+        return Promise.resolve({ ok: false, offline: true });
+      }
+      if (inFlightSyncPromiseRef.current) {
+        needsResyncAfterFlightRef.current = true;
+        return inFlightSyncPromiseRef.current;
+      }
+
+      const executeLoop = async (): Promise<{ ok: boolean; offline?: boolean }> => {
+        let lastResult: { ok: boolean; offline?: boolean } = { ok: true };
+        while (true) {
+          if (isFirestoreQuotaExceeded()) {
+            lastResult = { ok: false, offline: true };
+            break;
+          }
+          needsResyncAfterFlightRef.current = false;
+          const flushedKeyRevs = new Map(dirtyKeyRevisionsRef.current);
+          if (flushedKeyRevs.size === 0) {
+            hasDirtyCloudChangesRef.current = false;
+            break;
+          }
+
+          const fullSnapshot = getDeviceStorageSnapshot();
+          const patch: Record<string, string> = {};
+          const deletedKeys: string[] = [];
+          flushedKeyRevs.forEach((_rev, key) => {
+            if (key in fullSnapshot) {
+              patch[key] = fullSnapshot[key];
+            } else {
+              deletedKeys.push(key);
+            }
+          });
+
+          if (Object.keys(patch).length === 0 && deletedKeys.length === 0) {
+            flushedKeyRevs.forEach((sentRev, key) => {
+              if (dirtyKeyRevisionsRef.current.get(key) === sentRev) {
+                dirtyKeyRevisionsRef.current.delete(key);
+              }
+            });
+            if (dirtyKeyRevisionsRef.current.size === 0) {
+              hasDirtyCloudChangesRef.current = false;
+            }
+            break;
+          }
+
+          const allowEmptyMasterMembers =
+            allowEmptyMasterMembersRef.current &&
+            (DEVICE_STORAGE_KEYS.MASTER_MEMBERS in patch ||
+              deletedKeys.includes(DEVICE_STORAGE_KEYS.MASTER_MEMBERS));
+
+          const res = await patchUserCloudData(userId, fullSnapshot, patch, deletedKeys, {
+            baseVersion: lastServerVersionRef.current,
+            allowEmptyMasterMembers,
+          });
+          lastResult = { ok: Boolean(res.ok), offline: res.offline };
+
+          if (res.ok) {
+            consecutivePushFailuresRef.current = 0;
+            nextPushRetryAtRef.current = 0;
+            if (allowEmptyMasterMembers) {
+              allowEmptyMasterMembersRef.current = false;
+            }
+            if (typeof res.version === 'number' && res.version > lastServerVersionRef.current) {
+              lastServerVersionRef.current = res.version;
+            }
+            flushedKeyRevs.forEach((sentRev, key) => {
+              if (dirtyKeyRevisionsRef.current.get(key) === sentRev) {
+                dirtyKeyRevisionsRef.current.delete(key);
+              }
+            });
+            if (dirtyKeyRevisionsRef.current.size === 0) {
+              hasDirtyCloudChangesRef.current = false;
+            } else {
+              needsResyncAfterFlightRef.current = true;
+            }
+
+            // 다른 창/기기가 동시 수정하거나 서버가 전체회원을 보호 복구한 데이터가 반환되면 즉시 화면에 반영
+            if (res.hasRemoteUpdates && res.data && cloudSyncReadyRef.current) {
+              applyAuthoritativeRemoteState(
+                res.version || lastServerVersionRef.current,
+                res.data,
+                { allowSameVersion: true }
+              );
+            }
+          } else {
+            hasDirtyCloudChangesRef.current = true;
+            if (res.quotaExceeded) {
+              consecutivePushFailuresRef.current = 5;
+              nextPushRetryAtRef.current = Date.now() + 15 * 60 * 1000;
+            } else {
+              consecutivePushFailuresRef.current = Math.min(
+                consecutivePushFailuresRef.current + 1,
+                5
+              );
+              const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, consecutivePushFailuresRef.current - 1));
+              nextPushRetryAtRef.current = Date.now() + backoffMs;
+            }
+            break;
+          }
+
+          if (!needsResyncAfterFlightRef.current || !cloudSyncReadyRef.current) {
+            break;
+          }
+        }
+        return lastResult;
+      };
+
+      const promise = executeLoop().finally(() => {
+        inFlightSyncPromiseRef.current = null;
+      });
+      inFlightSyncPromiseRef.current = promise;
+      return promise;
+    },
+    [applyAuthoritativeRemoteState]
+  );
+
   useEffect(() => {
+    if (!authUser) {
+      cloudSyncReadyRef.current = false;
+      hasDirtyCloudChangesRef.current = false;
+      dirtyKeyRevisionsRef.current.clear();
+      pendingRelayKeysRef.current.clear();
+      needsResyncAfterFlightRef.current = false;
+      lastServerVersionRef.current = 0;
+      lastProfileUpdatedAtRef.current = 0;
+      setHydratedCloudUserId(null);
+      if (pendingCloudSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingCloudSyncTimerRef.current);
+        pendingCloudSyncTimerRef.current = null;
+      }
+      if (durableMaxWaitTimerRef.current !== null) {
+        window.clearTimeout(durableMaxWaitTimerRef.current);
+        durableMaxWaitTimerRef.current = null;
+      }
+      if (pendingRelayTimerRef.current !== null) {
+        window.clearTimeout(pendingRelayTimerRef.current);
+        pendingRelayTimerRef.current = null;
+      }
+      setShowWorkoutCalendarModal(false);
+      return;
+    }
+
+    let cancelled = false;
+    const currentUserId = authUser.id;
+    cloudSyncReadyRef.current = false;
+    hasDirtyCloudChangesRef.current = false;
+    dirtyKeyRevisionsRef.current.clear();
+    pendingRelayKeysRef.current.clear();
+    needsResyncAfterFlightRef.current = false;
+    lastServerVersionRef.current = 0;
+    lastProfileUpdatedAtRef.current = 0;
+    setHydratedCloudUserId((prev) => (prev === currentUserId ? null : prev));
+
+    refreshActiveAuthTabHeartbeat();
+
+    const handleUnauthorizedLogout = () => {
+      if (cancelled) return;
+      cloudSyncReadyRef.current = false;
+      hasDirtyCloudChangesRef.current = false;
+      dirtyKeyRevisionsRef.current.clear();
+      setHydratedCloudUserId(null);
+      clearAuthSession();
+      setAuthUser(null);
+      setActiveTab('courts');
+      setShowLoginModal(false);
+      setShowAdminDbModal(false);
+      setShowQrModal(false);
+      setShowWorkoutCalendarModal(false);
+      setShowGenerateModal(false);
+      setShowResetModal(false);
+      if (hasOtherActiveAuthTabs()) {
+        resetMemoryOnlyForGuestSession();
+      } else {
+        resetLocalStorageForGuestSession();
+      }
+      setResetEpoch((prev) => prev + 1);
+    };
+
+    const flushLiveRelay = (keepalive = false) => {
+      if (pendingRelayTimerRef.current !== null) {
+        window.clearTimeout(pendingRelayTimerRef.current);
+        pendingRelayTimerRef.current = null;
+      }
+      if (cancelled || !cloudSyncReadyRef.current) {
+        pendingRelayKeysRef.current.clear();
+        return;
+      }
+      if (pendingRelayKeysRef.current.size === 0) return;
+
+      const keysToRelay = Array.from(pendingRelayKeysRef.current);
+      pendingRelayKeysRef.current.clear();
+
+      const fullSnapshot = getDeviceStorageSnapshot();
+      const relayPatch: Record<string, string> = {};
+      const relayDeleted: string[] = [];
+      for (const key of keysToRelay) {
+        if (key in fullSnapshot) {
+          relayPatch[key] = fullSnapshot[key];
+        } else {
+          relayDeleted.push(key);
+        }
+      }
+      if (Object.keys(relayPatch).length === 0 && relayDeleted.length === 0) return;
+
+      void broadcastAccountDelta(currentUserId, relayPatch, relayDeleted, {
+        baseVersion: lastServerVersionRef.current,
+        keepalive,
+      });
+    };
+
+    const triggerDurableCloudPush = () => {
+      if (pendingCloudSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingCloudSyncTimerRef.current);
+        pendingCloudSyncTimerRef.current = null;
+      }
+      if (durableMaxWaitTimerRef.current !== null) {
+        window.clearTimeout(durableMaxWaitTimerRef.current);
+        durableMaxWaitTimerRef.current = null;
+      }
+      if (cancelled || !cloudSyncReadyRef.current) return;
+      void runSerializedCloudPush(currentUserId);
+    };
+
+    const flushCloudSyncForExit = () => {
+      if (cancelled || !cloudSyncReadyRef.current) return;
+      // 1) 미전송 실시간 델타를 즉시 다른 기기에 전파
+      flushLiveRelay(true);
+      if (isFirestoreQuotaExceeded()) return;
+      if (pendingCloudSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingCloudSyncTimerRef.current);
+        pendingCloudSyncTimerRef.current = null;
+      }
+      if (durableMaxWaitTimerRef.current !== null) {
+        window.clearTimeout(durableMaxWaitTimerRef.current);
+        durableMaxWaitTimerRef.current = null;
+      }
+
+      if (dirtyKeyRevisionsRef.current.size === 0 && !hasDirtyCloudChangesRef.current) {
+        return;
+      }
+
+      const flushedKeyRevs = new Map(dirtyKeyRevisionsRef.current);
+      if (flushedKeyRevs.size === 0) return;
+
+      const fullSnapshot = getDeviceStorageSnapshot();
+      const patch: Record<string, string> = {};
+      const deletedKeys: string[] = [];
+      flushedKeyRevs.forEach((_rev, key) => {
+        if (key in fullSnapshot) {
+          patch[key] = fullSnapshot[key];
+        } else {
+          deletedKeys.push(key);
+        }
+      });
+
+      if (Object.keys(patch).length === 0 && deletedKeys.length === 0) return;
+
+      void patchUserCloudData(currentUserId, fullSnapshot, patch, deletedKeys, {
+        keepalive: true,
+        baseVersion: lastServerVersionRef.current,
+      }).then((res) => {
+        if (!cancelled && res.ok) {
+          if (typeof res.version === 'number' && res.version > lastServerVersionRef.current) {
+            lastServerVersionRef.current = res.version;
+          }
+          flushedKeyRevs.forEach((sentRev, key) => {
+            if (dirtyKeyRevisionsRef.current.get(key) === sentRev) {
+              dirtyKeyRevisionsRef.current.delete(key);
+            }
+          });
+          if (dirtyKeyRevisionsRef.current.size === 0) {
+            hasDirtyCloudChangesRef.current = false;
+          }
+        }
+      });
+    };
+
+    const scheduleCloudSync = (changedKey?: string) => {
+      if (cancelled || !cloudSyncReadyRef.current) return;
+      syncRevisionRef.current += 1;
+      const rev = syncRevisionRef.current;
+      hasDirtyCloudChangesRef.current = true;
+      if (changedKey) {
+        dirtyKeyRevisionsRef.current.set(changedKey, rev);
+        pendingRelayKeysRef.current.add(changedKey);
+      }
+
+      // 1단계: 초저지연 실시간 릴레이 (40ms 마이크로 배칭으로 같은 클릭에서 발생한 다중 키 변경을 1건으로 묶어 즉시 전파, 추가 DB 쓰기 0건)
+      if (pendingRelayKeysRef.current.size > 0 && pendingRelayTimerRef.current === null) {
+        pendingRelayTimerRef.current = window.setTimeout(() => {
+          flushLiveRelay(false);
+        }, 40);
+      }
+
+      if (isFirestoreQuotaExceeded()) {
+        return;
+      }
+
+      // 2단계: 영구 DB 저장 (빠른 디바운스 250~350ms + 최대 대기 1200ms 상한으로 연속 입력 중에도 지연 없이 안전 저장)
+      if (pendingCloudSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingCloudSyncTimerRef.current);
+      }
+      const debounceMs = isLocalAccountId(currentUserId) ? 250 : 350;
+      pendingCloudSyncTimerRef.current = window.setTimeout(() => {
+        triggerDurableCloudPush();
+      }, debounceMs);
+
+      if (durableMaxWaitTimerRef.current === null) {
+        durableMaxWaitTimerRef.current = window.setTimeout(() => {
+          triggerDurableCloudPush();
+        }, 1200);
+      }
+    };
+
+    let pollInFlight = false;
+    const pullLatestFromServer = async (forceCheck = false) => {
+      if (cancelled || !cloudSyncReadyRef.current) return;
+      if (pollInFlight) return;
+      // 로컬 편집 전송 직전/진행 중에는 1초 폴링을 다음 틱으로 양보하여 불필요한 경쟁 방지
+      if (
+        !forceCheck &&
+        (inFlightSyncPromiseRef.current !== null || pendingCloudSyncTimerRef.current !== null)
+      ) {
+        return;
+      }
+      pollInFlight = true;
+      try {
+        const res = await fetchUserCloudData(currentUserId, {
+          sinceVersion: lastServerVersionRef.current || undefined,
+          sinceProfileUpdatedAt: lastProfileUpdatedAtRef.current || undefined,
+        });
+        if (cancelled || !cloudSyncReadyRef.current) return;
+        if (res.unauthorized) {
+          handleUnauthorizedLogout();
+          return;
+        }
+        if (
+          typeof res.profileUpdatedAt === 'number' &&
+          res.profileUpdatedAt > lastProfileUpdatedAtRef.current
+        ) {
+          lastProfileUpdatedAtRef.current = res.profileUpdatedAt;
+        }
+        if (res.user && res.user.id === currentUserId) {
+          const freshProfile = res.user;
+          setAuthUser((prev) =>
+            prev &&
+            prev.id === freshProfile.id &&
+            prev.displayName === freshProfile.displayName &&
+            prev.nickname === freshProfile.nickname &&
+            prev.profileImage === freshProfile.profileImage &&
+            prev.gender === freshProfile.gender &&
+            prev.ageGroup === freshProfile.ageGroup &&
+            prev.birthDate === freshProfile.birthDate &&
+            prev.birthYear === freshProfile.birthYear &&
+            prev.introRegion === freshProfile.introRegion &&
+            prev.introClub === freshProfile.introClub &&
+            prev.introJoinSource === freshProfile.introJoinSource &&
+            prev.introMessage === freshProfile.introMessage &&
+            prev.mustChangePassword === freshProfile.mustChangePassword
+              ? prev
+              : freshProfile
+          );
+        }
+        if (res.ok && !res.notModified && res.hasData && res.version > lastServerVersionRef.current) {
+          applyAuthoritativeRemoteState(res.version, res.data);
+        }
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    const unsubscribeStorageChange = subscribeDeviceStorageChange((changedKey) => {
+      scheduleCloudSync(changedKey);
+    });
+
+    const unsubscribeRemoteStream = subscribeUserCloudStream(
+      currentUserId,
+      (payload) => {
+        if (cancelled) return;
+        applyRemoteSyncPayload(payload);
+      },
+      (updatedUser, profileUpdatedAt) => {
+        if (cancelled || updatedUser.id !== currentUserId) return;
+        if (
+          typeof profileUpdatedAt === 'number' &&
+          profileUpdatedAt > lastProfileUpdatedAtRef.current
+        ) {
+          lastProfileUpdatedAtRef.current = profileUpdatedAt;
+        }
+        setAuthUser((prev) =>
+          prev &&
+          prev.id === updatedUser.id &&
+          prev.displayName === updatedUser.displayName &&
+          prev.nickname === updatedUser.nickname &&
+          prev.profileImage === updatedUser.profileImage &&
+          prev.gender === updatedUser.gender &&
+          prev.ageGroup === updatedUser.ageGroup &&
+          prev.birthDate === updatedUser.birthDate &&
+          prev.birthYear === updatedUser.birthYear &&
+          prev.introRegion === updatedUser.introRegion &&
+          prev.introClub === updatedUser.introClub &&
+          prev.introJoinSource === updatedUser.introJoinSource &&
+          prev.introMessage === updatedUser.introMessage &&
+          prev.mustChangePassword === updatedUser.mustChangePassword
+            ? prev
+            : updatedUser
+        );
+      },
+      (connectedMeta) => {
+        if (cancelled || !cloudSyncReadyRef.current) return;
+        const versionBehind =
+          connectedMeta.version > 0 && connectedMeta.version > lastServerVersionRef.current;
+        const profileBehind =
+          typeof connectedMeta.profileUpdatedAt === 'number' &&
+          connectedMeta.profileUpdatedAt > lastProfileUpdatedAtRef.current;
+        if (versionBehind || profileBehind) {
+          void pullLatestFromServer(true);
+        }
+      }
+    );
+
+    // 주기적 하트비트 및 안전 재동기화 (Firebase 계정은 onSnapshot 실시간 수신을 사용하므로 1초 폴링 제거)
+    let tickCount = 0;
+    let needsInitialBootstrapRetry = false;
+    let bootstrapInFlight = false;
+    const isFirebaseAccount = !isLocalAccountId(currentUserId);
+    const oneSecondRefreshTimer = window.setInterval(() => {
+      if (cancelled) return;
+      tickCount += 1;
+      if (tickCount % 3 === 0) {
+        refreshActiveAuthTabHeartbeat();
+      }
+      // APK 네트워크 일시 지연으로 초기 서버 DB 복원이 미완료된 경우 자동 재시도 (할당량 초과 시 중단)
+      if (needsInitialBootstrapRetry && !bootstrapInFlight) {
+        if (isFirestoreQuotaExceeded()) return;
+        if (tickCount % 5 === 0) {
+          void bootstrapUserCloudDb();
+        }
+        return;
+      }
+      if (!cloudSyncReadyRef.current) return;
+      // 오프라인/오류로 미전송된 로컬 변경이 남아 있으면 백오프 간격 준수 후 재전송 (할당량 초과 시 자동 재시도 중단)
+      if (
+        dirtyKeyRevisionsRef.current.size > 0 &&
+        inFlightSyncPromiseRef.current === null &&
+        pendingCloudSyncTimerRef.current === null
+      ) {
+        if (isFirestoreQuotaExceeded()) {
+          return;
+        }
+        if (Date.now() >= nextPushRetryAtRef.current) {
+          void runSerializedCloudPush(currentUserId);
+        }
+        return;
+      }
+      if (document.visibilityState === 'hidden') return;
+      // 실시간 SSE(및 Firebase onSnapshot)가 즉각 동기화를 수행하므로 30~60초 주기 안전 검증만 수행 (할당량 절약)
+      if (isFirebaseAccount) {
+        if (!isFirestoreQuotaExceeded() && tickCount % 60 === 0) {
+          void pullLatestFromServer(false);
+        }
+        return;
+      }
+      if (!isFirestoreQuotaExceeded() && tickCount % 30 === 0) {
+        void pullLatestFromServer(false);
+      }
+    }, 1000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushCloudSyncForExit();
+      } else if (document.visibilityState === 'visible') {
+        // Android APK에서 갤러리(프로필 사진 선택)나 다른 앱 전환 후 복귀 시 세션 유지 및 즉시 최신 DB 동기화
+        clearSessionUnloadMarker();
+        refreshActiveAuthTabHeartbeat();
+        if (isFirestoreQuotaExceeded()) return;
+        if (needsInitialBootstrapRetry && !bootstrapInFlight) {
+          void bootstrapUserCloudDb();
+        } else {
+          void pullLatestFromServer(true);
+        }
+      }
+    };
+
+    const handleWindowFocusOrOnline = () => {
+      clearSessionUnloadMarker();
+      refreshActiveAuthTabHeartbeat();
+      if (isFirestoreQuotaExceeded()) return;
+      if (needsInitialBootstrapRetry && !bootstrapInFlight) {
+        void bootstrapUserCloudDb();
+        return;
+      }
+      if (
+        dirtyKeyRevisionsRef.current.size > 0 &&
+        inFlightSyncPromiseRef.current === null &&
+        Date.now() >= nextPushRetryAtRef.current
+      ) {
+        void runSerializedCloudPush(currentUserId);
+      } else {
+        void pullLatestFromServer(true);
+      }
+    };
+
+    const handlePageHide = (event: PageTransitionEvent) => {
+      flushCloudSyncForExit();
+      if (!event.persisted) {
+        markAuthSessionUnloading();
+      }
+    };
+
+    const handleBeforeUnload = () => {
+      flushCloudSyncForExit();
+      markAuthSessionUnloading();
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      clearSessionUnloadMarker();
+      if (event.persisted && !getStoredAuthUser()) {
+        handleUnauthorizedLogout();
+      } else if (event.persisted) {
+        refreshActiveAuthTabHeartbeat();
+        if (needsInitialBootstrapRetry && !bootstrapInFlight) {
+          void bootstrapUserCloudDb();
+        } else {
+          void pullLatestFromServer(true);
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocusOrOnline);
+    window.addEventListener('online', handleWindowFocusOrOnline);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pageshow', handlePageShow);
+
+    const bootstrapUserCloudDb = async () => {
+      if (bootstrapInFlight || cancelled) return;
+      bootstrapInFlight = true;
+      try {
+        let cloud = await fetchUserCloudData(currentUserId);
+        // Android APK 초기 구동/모바일 네트워크 지연 대비 최대 3회 자동 재시도
+        const retryDelays = [350, 800];
+        for (const delayMs of retryDelays) {
+          if (cancelled || cloud.ok || cloud.unauthorized) break;
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+          if (cancelled) return;
+          cloud = await fetchUserCloudData(currentUserId);
+        }
+
+        const freshUser = await refreshAuthUserProfile();
+        if (cancelled) return;
+
+        if (cloud.unauthorized) {
+          needsInitialBootstrapRetry = false;
+          handleUnauthorizedLogout();
+          return;
+        }
+
+        if (typeof cloud.profileUpdatedAt === 'number') {
+          lastProfileUpdatedAtRef.current = cloud.profileUpdatedAt;
+        }
+
+        const authoritativeProfile = freshUser || cloud.user;
+        if (authoritativeProfile && authoritativeProfile.id === currentUserId) {
+          setAuthUser((prev) =>
+            prev &&
+            prev.id === authoritativeProfile.id &&
+            prev.displayName === authoritativeProfile.displayName &&
+            prev.nickname === authoritativeProfile.nickname &&
+            prev.profileImage === authoritativeProfile.profileImage &&
+            prev.gender === authoritativeProfile.gender &&
+            prev.ageGroup === authoritativeProfile.ageGroup &&
+            prev.birthDate === authoritativeProfile.birthDate &&
+            prev.birthYear === authoritativeProfile.birthYear &&
+            prev.introRegion === authoritativeProfile.introRegion &&
+            prev.introClub === authoritativeProfile.introClub &&
+            prev.introJoinSource === authoritativeProfile.introJoinSource &&
+            prev.introMessage === authoritativeProfile.introMessage &&
+            prev.mustChangePassword === authoritativeProfile.mustChangePassword
+              ? prev
+              : authoritativeProfile
+          );
+        }
+
+        if (cloud.hasData) {
+          needsInitialBootstrapRetry = false;
+          if (cloud.version > 0) {
+            lastServerVersionRef.current = cloud.version;
+          }
+          applyAuthoritativeRemoteState(cloud.version, cloud.data, { forceNotifyAll: true });
+          if (cloud.needsServerPush) {
+            const pushRes = await pushUserCloudData(currentUserId, cloud.data, {
+              baseVersion: lastServerVersionRef.current,
+            });
+            if (pushRes.ok && typeof pushRes.version === 'number') {
+              lastServerVersionRef.current = Math.max(lastServerVersionRef.current, pushRes.version);
+            }
+            if (pushRes.hasRemoteUpdates && pushRes.data && !cancelled) {
+              applyAuthoritativeRemoteState(
+                pushRes.version || lastServerVersionRef.current,
+                pushRes.data,
+                { forceNotifyAll: true, allowSameVersion: true }
+              );
+            }
+          }
+          if (cancelled) return;
+          setHydratedCloudUserId(currentUserId);
+          return;
+        }
+
+        // 서버가 명시적으로 "신규 빈 계정(source === 'server' && ok)"임을 확정한 경우에만 초기 DB 생성
+        if (cloud.ok && cloud.source === 'server') {
+          needsInitialBootstrapRetry = false;
+          runWithoutCloudChangeNotifications(() => {
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(players));
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_COURTS, JSON.stringify(courts));
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_MATCHES, JSON.stringify(activeMatches));
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_QUEUED, JSON.stringify(queuedMatches));
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_HISTORY, JSON.stringify(roundHistory));
+            saveArchivedPlayersToStorage(archivedPlayers);
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(options));
+            setDeviceStorageItem(LOCAL_STORAGE_KEY_NAME, meetupName);
+            saveMasterMembersToStorage(masterMembers);
+          });
+          const initPushRes = await pushUserCloudData(currentUserId, getDeviceStorageSnapshot());
+          if (initPushRes.ok && typeof initPushRes.version === 'number') {
+            lastServerVersionRef.current = Math.max(
+              lastServerVersionRef.current,
+              initPushRes.version
+            );
+          }
+          if (initPushRes.hasRemoteUpdates && initPushRes.data && !cancelled) {
+            applyAuthoritativeRemoteState(
+              initPushRes.version || lastServerVersionRef.current,
+              initPushRes.data,
+              { forceNotifyAll: true, allowSameVersion: true }
+            );
+          }
+          if (cancelled) return;
+          setHydratedCloudUserId(currentUserId);
+          return;
+        }
+
+        // 네트워크 오류/APK WebView 일시 단절 시에는 절대로 빈 상태로 서버 DB를 덮어쓰지 않고 1초 주기로 재시도
+        needsInitialBootstrapRetry = true;
+      } finally {
+        bootstrapInFlight = false;
+      }
+    };
+
+    void bootstrapUserCloudDb();
+
+    return () => {
+      cancelled = true;
+      cloudSyncReadyRef.current = false;
+      window.clearInterval(oneSecondRefreshTimer);
+      if (pendingCloudSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingCloudSyncTimerRef.current);
+        pendingCloudSyncTimerRef.current = null;
+      }
+      if (durableMaxWaitTimerRef.current !== null) {
+        window.clearTimeout(durableMaxWaitTimerRef.current);
+        durableMaxWaitTimerRef.current = null;
+      }
+      if (pendingRelayTimerRef.current !== null) {
+        window.clearTimeout(pendingRelayTimerRef.current);
+        pendingRelayTimerRef.current = null;
+      }
+      pendingRelayKeysRef.current.clear();
+      unsubscribeStorageChange();
+      unsubscribeRemoteStream();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocusOrOnline);
+      window.removeEventListener('online', handleWindowFocusOrOnline);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [authUser?.id, runSerializedCloudPush, applyAuthoritativeRemoteState, applyRemoteSyncPayload]);
+
+  const handleAuthChange = useCallback((nextUser: AuthUser | null) => {
+    setAuthUser(nextUser);
+    setIsFirebaseAuthAdmin(Boolean(nextUser) && canAccessFirebaseAdminDb());
+    if (!nextUser) {
+      setShowAdminDbModal(false);
+    }
+  }, []);
+
+  const handleForceCloudSync = useCallback(async (): Promise<{
+    ok: boolean;
+    offline?: boolean;
+  }> => {
+    if (!authUser) return { ok: false };
+    await resetFirestoreQuotaCooldown();
+    consecutivePushFailuresRef.current = 0;
+    nextPushRetryAtRef.current = 0;
+    if (pendingCloudSyncTimerRef.current !== null) {
+      window.clearTimeout(pendingCloudSyncTimerRef.current);
+      pendingCloudSyncTimerRef.current = null;
+    }
+    if (durableMaxWaitTimerRef.current !== null) {
+      window.clearTimeout(durableMaxWaitTimerRef.current);
+      durableMaxWaitTimerRef.current = null;
+    }
+    if (pendingRelayTimerRef.current !== null) {
+      window.clearTimeout(pendingRelayTimerRef.current);
+      pendingRelayTimerRef.current = null;
+    }
+    pendingRelayKeysRef.current.clear();
+    if (inFlightSyncPromiseRef.current) {
+      await inFlightSyncPromiseRef.current.catch(() => {});
+    }
+    const revBefore = syncRevisionRef.current;
+    const result = await pushUserCloudData(authUser.id, getDeviceStorageSnapshot(), {
+      baseVersion: lastServerVersionRef.current,
+      allowEmptyMasterMembers: allowEmptyMasterMembersRef.current,
+    });
+    if (result.ok) {
+      allowEmptyMasterMembersRef.current = false;
+      if (typeof result.version === 'number' && result.version > lastServerVersionRef.current) {
+        lastServerVersionRef.current = result.version;
+      }
+      if (result.hasRemoteUpdates && result.data) {
+        applyAuthoritativeRemoteState(
+          result.version || lastServerVersionRef.current,
+          result.data,
+          { allowSameVersion: true }
+        );
+      }
+      if (syncRevisionRef.current === revBefore) {
+        hasDirtyCloudChangesRef.current = false;
+        dirtyKeyRevisionsRef.current.clear();
+      }
+    }
+    return { ok: Boolean(result.ok), offline: result.offline };
+  }, [authUser, applyAuthoritativeRemoteState]);
+
+  const handleLogout = useCallback(async () => {
+    if (pendingCloudSyncTimerRef.current !== null) {
+      window.clearTimeout(pendingCloudSyncTimerRef.current);
+      pendingCloudSyncTimerRef.current = null;
+    }
+    if (authUser && cloudSyncReadyRef.current && !isCloudSessionHydrating) {
+      cloudSyncReadyRef.current = false;
+
+      if (inFlightSyncPromiseRef.current) {
+        await inFlightSyncPromiseRef.current.catch(() => {});
+      }
+
+      // 미전송 로컬 변경분이 있을 때만 해당 키를 경량 PATCH로 안전 저장 (다른 창에서 저장한 최신 DB를 덮어쓰지 않음)
+      if (dirtyKeyRevisionsRef.current.size > 0 || hasDirtyCloudChangesRef.current) {
+        runWithoutCloudChangeNotifications(() => {
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_PLAYERS, JSON.stringify(players));
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_COURTS, JSON.stringify(courts));
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_MATCHES, JSON.stringify(activeMatches));
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_QUEUED, JSON.stringify(queuedMatches));
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_HISTORY, JSON.stringify(roundHistory));
+          saveArchivedPlayersToStorage(archivedPlayers);
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(options));
+          setDeviceStorageItem(LOCAL_STORAGE_KEY_NAME, meetupName);
+          saveMasterMembersToStorage(masterMembers);
+          saveWorkoutRecords(workoutRecords);
+          saveViewingWorkoutDate(viewingWorkoutDate);
+          saveFourAmState(fourAmState);
+        });
+
+        const snapshotToSave = getDeviceStorageSnapshot();
+        const patch: Record<string, string> = {};
+        const deletedKeys: string[] = [];
+        dirtyKeyRevisionsRef.current.forEach((_rev, key) => {
+          if (key in snapshotToSave) {
+            patch[key] = snapshotToSave[key];
+          } else {
+            deletedKeys.push(key);
+          }
+        });
+
+        if (
+          (Object.keys(patch).length > 0 || deletedKeys.length > 0) &&
+          !isFirestoreQuotaExceeded()
+        ) {
+          const allowEmptyMasterMembers =
+            allowEmptyMasterMembersRef.current &&
+            (DEVICE_STORAGE_KEYS.MASTER_MEMBERS in patch ||
+              deletedKeys.includes(DEVICE_STORAGE_KEYS.MASTER_MEMBERS));
+          let pushRes = await patchUserCloudData(
+            authUser.id,
+            snapshotToSave,
+            patch,
+            deletedKeys,
+            {
+              baseVersion: lastServerVersionRef.current,
+              allowEmptyMasterMembers,
+            }
+          );
+          if (!pushRes.ok && !pushRes.quotaExceeded) {
+            await new Promise((resolve) => window.setTimeout(resolve, 150));
+            pushRes = await patchUserCloudData(
+              authUser.id,
+              snapshotToSave,
+              patch,
+              deletedKeys,
+              {
+                baseVersion: lastServerVersionRef.current,
+                allowEmptyMasterMembers,
+              }
+            );
+          }
+          if (pushRes.ok) {
+            hasDirtyCloudChangesRef.current = false;
+            dirtyKeyRevisionsRef.current.clear();
+            allowEmptyMasterMembersRef.current = false;
+          }
+        }
+      }
+    }
+    cloudSyncReadyRef.current = false;
+    hasDirtyCloudChangesRef.current = false;
+    dirtyKeyRevisionsRef.current.clear();
+    allowEmptyMasterMembersRef.current = false;
+    needsResyncAfterFlightRef.current = false;
+    lastServerVersionRef.current = 0;
+    lastProfileUpdatedAtRef.current = 0;
+    setHydratedCloudUserId(null);
+    clearAuthSession();
+    setAuthUser(null);
+    setActiveTab('courts');
+    setShowAdminDbModal(false);
+    setShowQrModal(false);
+    setShowWorkoutCalendarModal(false);
+    setShowGenerateModal(false);
+    setShowResetModal(false);
+    setShowCreateCourtConfirmModal(false);
+    setAssignQueueModalCourt(null);
+    if (hasOtherActiveAuthTabs()) {
+      resetMemoryOnlyForGuestSession();
+    } else {
+      resetLocalStorageForGuestSession();
+    }
+    clearWaitingClockState('guest');
+    setResetEpoch((prev) => prev + 1);
+  }, [
+    authUser,
+    isCloudSessionHydrating,
+    players,
+    courts,
+    activeMatches,
+    queuedMatches,
+    roundHistory,
+    archivedPlayers,
+    options,
+    meetupName,
+    masterMembers,
+    workoutRecords,
+    viewingWorkoutDate,
+    fourAmState,
+  ]);
+
+  // 실시간 운동 기록 동기화 저장 (로그인 상태에서 당일 날짜 또는 현재 캘린더에서 켜둔 날짜의 코트현황/게임목록/참가자명단/대진기록 실시간 저장 + 1달 이전 기록 자동 삭제)
+  useEffect(() => {
+    if (!isRegularLoggedIn || isCloudSessionHydrating) return;
     const now = new Date();
     const todayDateKey = formatDateKey(now);
     const yesterdayDateKey = getYesterdayDateKey(now);
@@ -607,13 +1869,15 @@ export default function App() {
     if (viewingWorkoutDate) {
       // 과거 날짜 운동 기록을 켜둔 상태에서 수정이 일어나면 해당 날짜의 운동 기록에 즉시 반영하여 모든 메뉴에서 정상 작동 보장
       const updated = upsertDailyWorkoutRecord(viewingWorkoutDate, currentSnapshot, {
-        preserveExistingIfEmpty: false,
-        removeIfEmpty: true,
+        preserveExistingIfEmpty: preserveRestoredRecord,
+        removeIfEmpty: !preserveRestoredRecord,
         now,
       });
-      savePreMidnightRecord(viewingWorkoutDate, currentSnapshot, now, {
-        skipTimestampFilter: true,
-      });
+      if (isWorkoutSnapshotNonEmpty(currentSnapshot) || !preserveRestoredRecord) {
+        savePreMidnightRecord(viewingWorkoutDate, currentSnapshot, now, {
+          skipTimestampFilter: true,
+        });
+      }
       setWorkoutRecords(updated);
       return;
     }
@@ -781,19 +2045,38 @@ export default function App() {
     viewingWorkoutDate,
     fourAmState,
     isFourAmModalOpen,
+    authUser,
+    isCloudSessionHydrating,
   ]);
 
-  // 어떤 메뉴에 있든 당일 참가자(players)와 전체 회원(masterMembers) 간 1:1 동기화 및
+  // 어떤 메뉴에 있든 당일 참가자(players)와 전체 회원(masterMembers) 간 1:1 동기화 (로그인 시에만),
+  // 전체 회원 관리의 영구 매칭 제외 설정 자동 동기화(모든 날/로그인·비로그인 모두),
   // 맨처음 등록된 4명의 첫 배정/진행 여부에 따른 지각 오프셋 실시간 동기화 보장
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     if (players.length > 0) {
-      const { updatedMembers, updatedPlayers, hasMemberChanges, hasPlayerChanges } =
-        syncPlayersAndMasterMembers(players, masterMembers);
-      if (hasMemberChanges) {
-        handleUpdateMasterMembers(updatedMembers);
+      let basePlayers = players;
+      let hasPlayerChanges = false;
+      let latestMembers = masterMembers;
+
+      if (isRegularLoggedIn) {
+        const synced = syncPlayersAndMasterMembers(players, masterMembers);
+        if (synced.hasMemberChanges) {
+          latestMembers = synced.updatedMembers;
+          handleUpdateMasterMembers(synced.updatedMembers);
+        }
+        if (synced.hasPlayerChanges) {
+          basePlayers = synced.updatedPlayers;
+          hasPlayerChanges = true;
+        }
       }
 
-      const basePlayers = hasPlayerChanges ? updatedPlayers : players;
+      const exclusionSynced = syncPlayerExclusionsWithMasterMembers(basePlayers, latestMembers);
+      if (exclusionSynced.hasChanges) {
+        basePlayers = exclusionSynced.updatedPlayers;
+        hasPlayerChanges = true;
+      }
+
       const recalculated = recalculateRelativeLateOffsets(
         basePlayers,
         activeMatches,
@@ -810,24 +2093,104 @@ export default function App() {
         setPlayers(recalculated);
       }
     }
-  }, [players, activeMatches, queuedMatches]);
+  }, [players, masterMembers, activeMatches, queuedMatches, authUser, isCloudSessionHydrating]);
 
-  // 전체 회원 또는 참가자 정보(이름/성별/급수)가 변경되었을 때 모든 메뉴(코트현황, 게임목록, 대진기록, 보관선수, 당일 Stash)에 즉시 반영
+  // 전체 회원 또는 참가자 정보(이름/성별/급수/꼬깔번호)가 변경되었을 때 모든 메뉴(코트현황, 게임목록, 대진기록, 보관선수, 당일 Stash, 운동기록)에 즉시 반영
   const handleSyncMemberEdit = useCallback(
-    (oldMember: MasterMember, updatedMember: MasterMember) => {
+    (
+      oldMember: MasterMember,
+      updatedMember: MasterMember,
+      targetPlayerId?: string,
+      updatedConeNumber?: string | null
+    ) => {
+      const hasConeUpdate = updatedConeNumber !== undefined;
+      const normalizedCone =
+        updatedConeNumber && updatedConeNumber.trim() !== ''
+          ? updatedConeNumber.trim()
+          : undefined;
+
       const matchesTargetMember = (p: {
+        id?: string;
         name: string;
         gender: string;
         tier: string;
         masterMemberId?: string;
         isTest?: boolean;
-      }) =>
-        !p.isTest &&
-        ((p.masterMemberId && p.masterMemberId === updatedMember.id) ||
+      }) => {
+        if (targetPlayerId && p.id === targetPlayerId) return true;
+        if (p.isTest) return false;
+        return (
+          (Boolean(p.masterMemberId) && p.masterMemberId === updatedMember.id) ||
           (!p.masterMemberId &&
             p.name.trim().toLowerCase() === oldMember.name.trim().toLowerCase() &&
             p.gender === oldMember.gender &&
-            p.tier === oldMember.tier));
+            p.tier === oldMember.tier)
+        );
+      };
+
+      const matchedPlayerIds = new Set<string>();
+      if (targetPlayerId) {
+        matchedPlayerIds.add(targetPlayerId);
+      }
+      const storedArchiveSnapshot = loadArchivedPlayers();
+      Object.keys(storedArchiveSnapshot).forEach((pid) => {
+        const p = storedArchiveSnapshot[pid];
+        if (p && matchesTargetMember(p)) {
+          matchedPlayerIds.add(pid);
+        }
+      });
+
+      const isTestTarget = Boolean(targetPlayerId && targetPlayerId.startsWith('p_test_'));
+
+      const syncMatchListSnapshots = (
+        matches: CourtMatch[],
+        extraMatchedIds?: Set<string>,
+        includeConeUpdate: boolean = true
+      ): { matches: CourtMatch[]; changed: boolean } => {
+        let listChanged = false;
+        const nextMatches = matches.map((match) => {
+          if (!match.playerSnapshots) return match;
+          let snapChanged = false;
+          const nextSnaps = { ...match.playerSnapshots };
+          Object.keys(nextSnaps).forEach((pid) => {
+            const snap = nextSnaps[pid];
+            if (!snap) return;
+            const isMatchedById =
+              matchedPlayerIds.has(pid) || (extraMatchedIds ? extraMatchedIds.has(pid) : false);
+            const isMatchedByInfo =
+              !isTestTarget &&
+              !pid.startsWith('p_test_') &&
+              snap.name.trim().toLowerCase() === oldMember.name.trim().toLowerCase() &&
+              snap.gender === oldMember.gender &&
+              snap.tier === oldMember.tier;
+            if (isMatchedById || isMatchedByInfo) {
+              const nextCone =
+                includeConeUpdate && hasConeUpdate ? normalizedCone : snap.coneNumber;
+              if (
+                snap.name !== updatedMember.name ||
+                snap.gender !== updatedMember.gender ||
+                snap.tier !== updatedMember.tier ||
+                snap.coneNumber !== nextCone
+              ) {
+                nextSnaps[pid] = {
+                  ...snap,
+                  name: updatedMember.name,
+                  gender: updatedMember.gender,
+                  tier: updatedMember.tier,
+                  coneNumber: nextCone,
+                };
+                snapChanged = true;
+              }
+            }
+          });
+          if (snapChanged) {
+            listChanged = true;
+            return { ...match, playerSnapshots: nextSnaps };
+          }
+          return match;
+        });
+        return { matches: listChanged ? nextMatches : matches, changed: listChanged };
+      };
 
       // 1. 보관된 선수(archivedPlayers) 정보 동기화
       setArchivedPlayers((prev) => {
@@ -835,13 +2198,18 @@ export default function App() {
         const next = { ...prev };
         Object.keys(next).forEach((pid) => {
           const p = next[pid];
-          if (!isTestPlayer(p) && matchesTargetMember(p)) {
+          if (p && matchesTargetMember(p)) {
+            matchedPlayerIds.add(pid);
+            const nextCone = hasConeUpdate ? normalizedCone : p.coneNumber;
             next[pid] = {
               ...p,
               name: updatedMember.name,
               gender: updatedMember.gender,
               tier: updatedMember.tier,
-              masterMemberId: updatedMember.id,
+              coneNumber: nextCone,
+              masterMemberId: p.isTest
+                ? p.masterMemberId
+                : p.masterMemberId ?? (updatedMember.id.startsWith('master_') ? updatedMember.id : undefined),
             };
             changed = true;
           }
@@ -853,59 +2221,46 @@ export default function App() {
         return prev;
       });
 
-      // 2. 완료된 대진 기록(roundHistory) 스냅샷 동기화
+      // 2. 진행 중 코트(activeMatches) 및 대기 게임(queuedMatches) 스냅샷 동기화 (코트현황, 게임목록, QR 실시간 열람)
+      setActiveMatches((prev) => {
+        const res = syncMatchListSnapshots(prev, undefined, true);
+        return res.changed ? res.matches : prev;
+      });
+
+      setQueuedMatches((prev) => {
+        const res = syncMatchListSnapshots(prev, undefined, true);
+        return res.changed ? res.matches : prev;
+      });
+
+      // 3. 완료된 대진 기록(roundHistory) 스냅샷 동기화
       setRoundHistory((prevHistory) => {
         let historyChanged = false;
         const nextHistory = prevHistory.map((round) => {
-          let roundChanged = false;
-          const nextMatches = round.matches.map((match) => {
-            if (!match.playerSnapshots) return match;
-            let snapChanged = false;
-            const nextSnaps = { ...match.playerSnapshots };
-            Object.keys(nextSnaps).forEach((pid) => {
-              const snap = nextSnaps[pid];
-              if (
-                snap.name.trim().toLowerCase() === oldMember.name.trim().toLowerCase() &&
-                snap.gender === oldMember.gender &&
-                snap.tier === oldMember.tier
-              ) {
-                nextSnaps[pid] = {
-                  ...snap,
-                  name: updatedMember.name,
-                  gender: updatedMember.gender,
-                  tier: updatedMember.tier,
-                };
-                snapChanged = true;
-              }
-            });
-            if (snapChanged) {
-              roundChanged = true;
-              return { ...match, playerSnapshots: nextSnaps };
-            }
-            return match;
-          });
-          if (roundChanged) {
+          const res = syncMatchListSnapshots(round.matches, undefined, true);
+          if (res.changed) {
             historyChanged = true;
-            return { ...round, matches: nextMatches };
+            return { ...round, matches: res.matches };
           }
           return round;
         });
         return historyChanged ? nextHistory : prevHistory;
       });
 
-      // 3. 과거 운동 기록 열람 중일 때 보관된 당일 운동 Stash도 함께 동기화
+      // 4. 과거 운동 기록 열람 중일 때 보관된 당일 운동 Stash도 함께 동기화
       const stashed = loadTodayLiveStash();
       if (stashed) {
         let stashChanged = false;
+        const stashMatchedIds = new Set<string>(matchedPlayerIds);
         const nextStashPlayers = (stashed.players || []).map((p) => {
           if (!isTestPlayer(p) && matchesTargetMember(p)) {
             stashChanged = true;
+            stashMatchedIds.add(p.id);
             return {
               ...p,
               name: updatedMember.name,
               gender: updatedMember.gender,
               tier: updatedMember.tier,
-              masterMemberId: updatedMember.id,
+              masterMemberId: p.masterMemberId ?? (updatedMember.id.startsWith('master_') ? updatedMember.id : undefined),
             };
           }
           return p;
@@ -914,26 +2269,43 @@ export default function App() {
         Object.keys(nextStashArchived).forEach((pid) => {
           const p = nextStashArchived[pid];
           if (p && !isTestPlayer(p) && matchesTargetMember(p)) {
+            stashMatchedIds.add(pid);
             nextStashArchived[pid] = {
               ...p,
               name: updatedMember.name,
               gender: updatedMember.gender,
               tier: updatedMember.tier,
-              masterMemberId: updatedMember.id,
+              masterMemberId: p.masterMemberId ?? (updatedMember.id.startsWith('master_') ? updatedMember.id : undefined),
             };
             stashChanged = true;
           }
         });
+        const nextStashActive = syncMatchListSnapshots(stashed.activeMatches || [], stashMatchedIds, false);
+        if (nextStashActive.changed) stashChanged = true;
+        const nextStashQueued = syncMatchListSnapshots(stashed.queuedMatches || [], stashMatchedIds, false);
+        if (nextStashQueued.changed) stashChanged = true;
+        const nextStashHistory = (stashed.roundHistory || []).map((round) => {
+          const res = syncMatchListSnapshots(round.matches, stashMatchedIds, false);
+          if (res.changed) {
+            stashChanged = true;
+            return { ...round, matches: res.matches };
+          }
+          return round;
+        });
+
         if (stashChanged) {
           saveTodayLiveStash({
             ...stashed,
             players: nextStashPlayers,
             archivedPlayers: nextStashArchived,
+            activeMatches: nextStashActive.matches,
+            queuedMatches: nextStashQueued.matches,
+            roundHistory: nextStashHistory,
           });
         }
       }
 
-      // 4. 최근 1개월 운동 기록(workoutRecords) 내부 선수 및 대진 기록 스냅샷도 함께 동기화
+      // 5. 최근 1개월 운동 기록(workoutRecords) 내부 선수, 진행/대기 경기 및 대진 기록 스냅샷도 함께 동기화
       const currentWorkoutMap = loadWorkoutRecords();
       let workoutMapChanged = false;
       const nextWorkoutMap: Record<string, DailyWorkoutRecord> = { ...currentWorkoutMap };
@@ -942,16 +2314,18 @@ export default function App() {
         const rec = nextWorkoutMap[dateKey];
         if (!rec) return;
         let recChanged = false;
+        const recMatchedIds = new Set<string>(matchedPlayerIds);
 
         const nextRecPlayers = (rec.players || []).map((p) => {
           if (!isTestPlayer(p) && matchesTargetMember(p)) {
             recChanged = true;
+            recMatchedIds.add(p.id);
             return {
               ...p,
               name: updatedMember.name,
               gender: updatedMember.gender,
               tier: updatedMember.tier,
-              masterMemberId: updatedMember.id,
+              masterMemberId: p.masterMemberId ?? (updatedMember.id.startsWith('master_') ? updatedMember.id : undefined),
             };
           }
           return p;
@@ -961,48 +2335,29 @@ export default function App() {
         Object.keys(nextRecArchived).forEach((pid) => {
           const p = nextRecArchived[pid];
           if (p && !isTestPlayer(p) && matchesTargetMember(p)) {
+            recMatchedIds.add(pid);
             nextRecArchived[pid] = {
               ...p,
               name: updatedMember.name,
               gender: updatedMember.gender,
               tier: updatedMember.tier,
-              masterMemberId: updatedMember.id,
+              masterMemberId: p.masterMemberId ?? (updatedMember.id.startsWith('master_') ? updatedMember.id : undefined),
             };
             recChanged = true;
           }
         });
 
+        const nextRecActive = syncMatchListSnapshots(rec.activeMatches || [], recMatchedIds, false);
+        if (nextRecActive.changed) recChanged = true;
+
+        const nextRecQueued = syncMatchListSnapshots(rec.queuedMatches || [], recMatchedIds, false);
+        if (nextRecQueued.changed) recChanged = true;
+
         const nextRecHistory = (rec.roundHistory || []).map((round) => {
-          let roundChanged = false;
-          const nextMatches = round.matches.map((match) => {
-            if (!match.playerSnapshots) return match;
-            let snapChanged = false;
-            const nextSnaps = { ...match.playerSnapshots };
-            Object.keys(nextSnaps).forEach((pid) => {
-              const snap = nextSnaps[pid];
-              if (
-                snap.name.trim().toLowerCase() === oldMember.name.trim().toLowerCase() &&
-                snap.gender === oldMember.gender &&
-                snap.tier === oldMember.tier
-              ) {
-                nextSnaps[pid] = {
-                  ...snap,
-                  name: updatedMember.name,
-                  gender: updatedMember.gender,
-                  tier: updatedMember.tier,
-                };
-                snapChanged = true;
-              }
-            });
-            if (snapChanged) {
-              roundChanged = true;
-              return { ...match, playerSnapshots: nextSnaps };
-            }
-            return match;
-          });
-          if (roundChanged) {
+          const res = syncMatchListSnapshots(round.matches, recMatchedIds, false);
+          if (res.changed) {
             recChanged = true;
-            return { ...round, matches: nextMatches };
+            return { ...round, matches: res.matches };
           }
           return round;
         });
@@ -1013,6 +2368,8 @@ export default function App() {
             ...rec,
             players: nextRecPlayers,
             archivedPlayers: nextRecArchived,
+            activeMatches: nextRecActive.matches,
+            queuedMatches: nextRecQueued.matches,
             roundHistory: nextRecHistory,
           };
         }
@@ -1028,6 +2385,7 @@ export default function App() {
 
   // Whenever players change, merge active players into archivedPlayers
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     if (players.length > 0) {
       setArchivedPlayers((prev) => {
         const updated = mergePlayersIntoArchive(players, prev);
@@ -1035,7 +2393,7 @@ export default function App() {
         return updated;
       });
     }
-  }, [players]);
+  }, [players, isCloudSessionHydrating]);
 
   const handleArchivePlayer = (player: Player) => {
     setArchivedPlayers((prev) => {
@@ -1063,6 +2421,7 @@ export default function App() {
                 name: snap.name,
                 gender: snap.gender,
                 tier: snap.tier,
+                coneNumber: snap.coneNumber,
                 isActive: false,
                 gamesPlayed: 0,
                 wins: 0,
@@ -1387,6 +2746,78 @@ export default function App() {
     }
   }, [activeTab, selectedBenchPlayerIds.length, selectedSwap]);
 
+  // 선수 삭제·출석취소·휴식/레슨/퇴장·코트투입 또는 경기 삭제 시 모든 메뉴의 교체/선택 상태를 즉시 정리
+  useEffect(() => {
+    const validBenchIds = new Set(
+      players
+        .filter(
+          (p) =>
+            p.isActive &&
+            !p.attendancePending &&
+            !activePlayingIds.has(p.id) &&
+            p.specialStatus !== 'resting' &&
+            p.specialStatus !== 'lesson' &&
+            !isPlayerLastMatchCompleted(p)
+        )
+        .map((p) => p.id)
+    );
+
+    setSelectedBenchPlayerIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => validBenchIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+
+    setSelectedSwap((prev) => {
+      if (!prev) return prev;
+      if (prev.source === 'bench') {
+        return validBenchIds.has(prev.playerId) ? prev : null;
+      }
+      if (prev.source === 'court' && prev.matchId) {
+        const match = activeMatches.find((m) => m.id === prev.matchId && m.status !== 'completed');
+        if (!match) return null;
+        const ids = [
+          match.teamA.player1Id,
+          match.teamA.player2Id,
+          match.teamB.player1Id,
+          match.teamB.player2Id,
+        ];
+        return ids.includes(prev.playerId) ? prev : null;
+      }
+      return prev;
+    });
+
+    setGameListSwapSelection((prev) => {
+      if (!prev) return prev;
+      if (prev.type === 'queued') {
+        const match = queuedMatches.find((m) => m.id === prev.matchId);
+        if (!match) return null;
+        const ids = [
+          match.teamA.player1Id,
+          match.teamA.player2Id,
+          match.teamB.player1Id,
+          match.teamB.player2Id,
+        ];
+        return ids.includes(prev.playerId) ? prev : null;
+      }
+      if (prev.type === 'active') {
+        const match = activeMatches.find((m) => m.id === prev.matchId && m.status !== 'completed');
+        if (!match) return null;
+        const ids = [
+          match.teamA.player1Id,
+          match.teamA.player2Id,
+          match.teamB.player1Id,
+          match.teamB.player2Id,
+        ];
+        return ids.includes(prev.playerId) ? prev : null;
+      }
+      if (prev.type === 'bench') {
+        return players.some((p) => p.id === prev.playerId && !p.attendancePending) ? prev : null;
+      }
+      return prev;
+    });
+  }, [players, activePlayingIds, activeMatches, queuedMatches]);
+
 
 
   // 다른 메뉴(코트 현황 등)에서도 타 코트 중복 선수 표시 중일 때 중복 선수 교체 외의 다른 영역 클릭(터치) 시 취소
@@ -1461,6 +2892,108 @@ export default function App() {
     );
   }, [roundHistory]);
 
+  // Waiting Clock Lifecycle: 브라우저/앱 종료 후 재실행·장시간 절전·클라우드 복원 시
+  // 대기 시간표가 닫혀 있던 시간만큼 폭증하지 않도록 로컬 정지 구간 추적 (Firestore 쓰기 없음)
+  const waitingClockScopeKey = authUser?.id || 'guest';
+  const initialWaitingClockScopeRef = useRef(waitingClockScopeKey);
+
+  useEffect(() => {
+    initializeWaitingClockOnBoot(initialWaitingClockScopeRef.current);
+
+    const heartbeatTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        recordWaitingClockHeartbeat();
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        markWaitingClockBackground({ isUnload: false });
+      } else {
+        handleWaitingClockResume();
+      }
+    };
+
+    const handlePageHide = (event: PageTransitionEvent) => {
+      markWaitingClockBackground({ isUnload: !event.persisted });
+    };
+
+    const handleBeforeUnload = () => {
+      markWaitingClockBackground({ isUnload: true });
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      handleWaitingClockResume({ fromBfCache: event.persisted });
+    };
+
+    const handleWindowFocus = () => {
+      handleWaitingClockResume();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('focus', handleWindowFocus);
+
+    return () => {
+      window.clearInterval(heartbeatTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    setWaitingClockScope(waitingClockScopeKey);
+  }, [waitingClockScopeKey]);
+
+  useEffect(() => {
+    if (isCloudSessionHydrating) return;
+    if (viewingWorkoutDate !== null) return;
+    if (players.length === 0) return;
+
+    reconcileWaitingClockWithSession({
+      players,
+      activeMatches,
+      queuedMatches,
+      completedMatches: allCompletedMatches,
+      courts,
+      isViewingPastDate: false,
+    });
+  }, [
+    isCloudSessionHydrating,
+    viewingWorkoutDate,
+    hydratedCloudUserId,
+    players,
+    activeMatches,
+    queuedMatches,
+    allCompletedMatches,
+    courts,
+  ]);
+
+  // 과거 날짜 운동 기록 열람 중에는 해당 기록의 마지막 활동 시각을 기준으로 대기 시간을 고정 표시
+  const frozenWaitingNow = useMemo<number | null>(() => {
+    if (viewingWorkoutDate === null) return null;
+    const latestTs = computeSessionLatestActivityAt({
+      players,
+      activeMatches,
+      queuedMatches,
+      completedMatches: allCompletedMatches,
+      courts,
+    });
+    return latestTs > 0 ? latestTs : Date.now();
+  }, [
+    viewingWorkoutDate,
+    players,
+    activeMatches,
+    queuedMatches,
+    allCompletedMatches,
+    courts,
+  ]);
+
 
   // -------------------------------------------------------------
   // Court & Cone Management Handlers
@@ -1485,7 +3018,7 @@ export default function App() {
     const isCurrentOtherClub = currentCone?.color === 'gray';
 
     // Update court cone queue, record completed turn in turnHistory, and reset turnStartedAt timer
-    const turnNow = Date.now();
+    const turnNow = getServerNow();
     setCourts((prevCourts) =>
       prevCourts.map((c) => {
         if (c.courtNumber !== courtNumber) return c;
@@ -1523,47 +3056,54 @@ export default function App() {
       setActiveMatches((prev) => prev.filter((m) => m.courtNumber !== courtNumber));
       soundEffects.playScorePoint();
     } else if (nextCone.color === 'red' && autoDeploy) {
-      // Switched to Our Club: If queue has matches, automatically pull the next queued team!
-      setQueuedMatches((prevQueue) => {
-        const deployableIdx = prevQueue.findIndex(
-          (m) =>
-            !m.isSpecialMatch ||
-            isSpecialMatchTurnReady(m, players, activeMatches, prevQueue, getEnrichedOptions(options))
+      // Switched to Our Club: If queue has matches, automatically pull the next deployable queued team!
+      const enrichedOpts = getEnrichedOptions(options);
+      const deployableIdx = queuedMatches.findIndex(
+        (m) =>
+          !m.isSpecialMatch ||
+          isSpecialMatchTurnReady(m, players, activeMatches, queuedMatches, enrichedOpts)
+      );
+      if (deployableIdx >= 0) {
+        const matchToDeploy = queuedMatches[deployableIdx];
+        const remainingQueue = queuedMatches.filter((_, i) => i !== deployableIdx);
+        const now = getServerNow();
+        const assignedMatch: CourtMatch = {
+          ...matchToDeploy,
+          courtNumber,
+          courtName: formatCourtName(extractCourtNumberLabel(targetCourt?.name, courtNumber)),
+          status: 'in_progress',
+          startedAt: now,
+          playerAssignedAt: {
+            [matchToDeploy.teamA.player1Id]: now,
+            [matchToDeploy.teamA.player2Id]: now,
+            [matchToDeploy.teamB.player1Id]: now,
+            [matchToDeploy.teamB.player2Id]: now,
+          },
+        };
+
+        const nextActive = [
+          ...activeMatches.filter((m) => m.courtNumber !== courtNumber),
+          assignedMatch,
+        ].sort((a, b) => a.courtNumber - b.courtNumber);
+
+        setActiveMatches(nextActive);
+        setQueuedMatches(
+          orderQueuedMatchesWithSpecial(remainingQueue, players, nextActive, enrichedOpts)
         );
-        if (deployableIdx >= 0) {
-          const matchToDeploy = prevQueue[deployableIdx];
-          const remainingQueue = prevQueue.filter((_, i) => i !== deployableIdx);
-          const now = Date.now();
-          const assignedMatch: CourtMatch = {
-            ...matchToDeploy,
-            courtNumber,
-            courtName: formatCourtName(extractCourtNumberLabel(targetCourt?.name, courtNumber)),
-            status: 'in_progress',
-            startedAt: now,
-            playerAssignedAt: {
-              [matchToDeploy.teamA.player1Id]: now,
-              [matchToDeploy.teamA.player2Id]: now,
-              [matchToDeploy.teamB.player1Id]: now,
-              [matchToDeploy.teamB.player2Id]: now,
-            },
-          };
-
-          setActiveMatches((prevActive) => {
-            const filtered = prevActive.filter((m) => m.courtNumber !== courtNumber);
-            return [...filtered, assignedMatch].sort((a, b) => a.courtNumber - b.courtNumber);
-          });
-
-          setConflictMatchTargetCourts({});
-          soundEffects.playWhistle();
-          return orderQueuedMatchesWithSpecial(
-            remainingQueue,
-            players,
-            activeMatches,
-            getEnrichedOptions(options)
-          );
-        }
-        return prevQueue;
-      });
+        const deployedSet = new Set(
+          [
+            matchToDeploy.teamA.player1Id,
+            matchToDeploy.teamA.player2Id,
+            matchToDeploy.teamB.player1Id,
+            matchToDeploy.teamB.player2Id,
+          ].filter(Boolean)
+        );
+        setPlayers((prev) =>
+          prev.map((p) => (deployedSet.has(p.id) ? { ...p, consecutiveRestRounds: 0 } : p))
+        );
+        setConflictMatchTargetCourts({});
+        soundEffects.playWhistle();
+      }
     }
 
     return nextCone;
@@ -1585,7 +3125,7 @@ export default function App() {
     } = advanceConeTurnQueue(cones, targetCourt.currentConeIndex || 0);
     if (!nextCone) return null;
 
-    const turnNow = Date.now();
+    const turnNow = getServerNow();
     const existing = activeMatches.find(
       (m) => Number(m.courtNumber) === cNum && m.status !== 'completed'
     );
@@ -1690,7 +3230,7 @@ export default function App() {
   const handleAddCourt = (name?: string) => {
     const nextNum =
       courts.length > 0 ? Math.max(...courts.map((c) => c.courtNumber)) + 1 : 1;
-    const now = Date.now();
+    const now = getServerNow();
     const formattedName = formatCourtName(extractCourtNumberLabel(name, nextNum));
     const newCourt: CourtInfo = {
       id: 'court_' + now,
@@ -1782,9 +3322,11 @@ export default function App() {
         return { ...p, consecutiveRestRounds: 0 };
       } else if (
         p.isActive &&
+        !p.attendancePending &&
         p.specialStatus !== 'resting' &&
         p.specialStatus !== 'lesson' &&
-        p.specialStatus !== 'exited'
+        p.specialStatus !== 'exited' &&
+        !isPlayerLastMatchCompleted(p)
       ) {
         return { ...p, consecutiveRestRounds: (p.consecutiveRestRounds || 0) + 1 };
       }
@@ -1821,7 +3363,7 @@ export default function App() {
         allKnownPlayersMap
       );
 
-      const now = Date.now();
+      const now = getServerNow();
       const completedMatch: CourtMatch = {
         ...targetMatch,
         courtName,
@@ -1871,10 +3413,28 @@ export default function App() {
       });
     }
 
-    // Remove from active matches and courts
+    // Remove from active matches and courts, and clean up any UI references to the removed court
     setActiveMatches((prev) => prev.filter((m) => Number(m.courtNumber) !== cNum));
     setCourts((prev) => prev.filter((c) => Number(c.courtNumber) !== cNum));
     setOptions((prev) => ({ ...prev, courtCount: Math.max(0, courts.length - 1) }));
+    if (assignQueueModalCourt !== null && Number(assignQueueModalCourt) === cNum) {
+      setAssignQueueModalCourt(null);
+    }
+    if (targetMatch && selectedSwap?.matchId === targetMatch.id) {
+      setSelectedSwap(null);
+    }
+    if (targetMatch && gameListSwapSelection?.matchId === targetMatch.id) {
+      setGameListSwapSelection(null);
+    }
+    setConflictMatchTargetCourts((prev) => {
+      const next: Record<string, number> = {};
+      let changed = false;
+      for (const [mId, tc] of Object.entries(prev)) {
+        if (Number(tc) === cNum) changed = true;
+        else next[mId] = tc;
+      }
+      return changed ? next : prev;
+    });
     soundEffects.playWhistle();
   };
 
@@ -1923,7 +3483,7 @@ export default function App() {
           ...c,
           cones: normalizedCones,
           currentConeIndex: 0,
-          turnStartedAt: didActiveConeChange ? Date.now() : c.turnStartedAt,
+          turnStartedAt: didActiveConeChange ? getServerNow() : c.turnStartedAt,
           turnHistory: filteredHistory,
         };
       })
@@ -1936,13 +3496,11 @@ export default function App() {
       if (existingActive) {
         const returnedToQueue: CourtMatch = {
           ...existingActive,
-          id: existingActive.id.startsWith('queued-')
-            ? existingActive.id
-            : `queued-${Date.now()}`,
+          id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           courtNumber: 0,
           courtName: undefined,
           status: 'queued',
-          startedAt: existingActive.startedAt || Date.now(),
+          startedAt: existingActive.startedAt || getServerNow(),
           completedAt: undefined,
           winner: undefined,
         };
@@ -1962,7 +3520,7 @@ export default function App() {
   // Quick preset for court counts (e.g. 2, 3, 4 courts)
   const handleSetCourtsPreset = (count: number) => {
     soundEffects.playRacketHit();
-    const now = Date.now();
+    const now = getServerNow();
     const newCourts: CourtInfo[] = Array.from({ length: count }, (_, i) => ({
       id: `court_${i + 1}`,
       courtNumber: i + 1,
@@ -1973,29 +3531,84 @@ export default function App() {
       currentConeIndex: 0,
       turnStartedAt: now,
     }));
+    const validCourtNums = new Set(newCourts.map((c) => Number(c.courtNumber)));
+    const orphanedMatches = activeMatches.filter((m) => !validCourtNums.has(Number(m.courtNumber)));
+    if (orphanedMatches.length > 0) {
+      const remainingActive = activeMatches.filter((m) => validCourtNums.has(Number(m.courtNumber)));
+      const returnedToQueue: CourtMatch[] = orphanedMatches.map((m, idx) => ({
+        ...m,
+        id: `queued-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        courtNumber: 0,
+        courtName: undefined,
+        status: 'queued',
+        completedAt: undefined,
+        winner: undefined,
+      }));
+      setActiveMatches(remainingActive);
+      setQueuedMatches((prev) =>
+        orderQueuedMatchesWithSpecial(
+          [...returnedToQueue, ...prev],
+          players,
+          remainingActive,
+          getEnrichedOptions(options)
+        )
+      );
+    }
+    if (assignQueueModalCourt !== null && !validCourtNums.has(Number(assignQueueModalCourt))) {
+      setAssignQueueModalCourt(null);
+    }
+    setConflictMatchTargetCourts({});
     setCourts(newCourts);
     setOptions((prev) => ({ ...prev, courtCount: count }));
   };
 
   // Helper to enrich MatchOptions with current session match counts and live court count
-  const getEnrichedOptions = (baseOptions: MatchOptions): MatchOptions => {
-    const allSessionMatches = [...allCompletedMatches, ...activeMatches, ...queuedMatches];
-    const totalSessionMatches = allSessionMatches.length;
-    const mixedSessionMatches = allSessionMatches.filter(
-      (m) => m.title?.includes('혼복')
-    ).length;
-    const liveCourtCount =
-      courts.length > 0 ? courts.length : Math.max(1, baseOptions.courtCount || 1);
+  const getEnrichedOptions = useCallback(
+    (baseOptions: MatchOptions): MatchOptions => {
+      const normalized = enforceGuestMatchOptions(
+        baseOptions,
+        isRegularLoggedIn,
+        baseOptions.courtCount
+      );
+      const totalSessionMatches =
+        allCompletedMatches.length + activeMatches.length + queuedMatches.length;
+      let mixedSessionMatches = 0;
+      for (const m of allCompletedMatches) {
+        if (m.title?.includes('혼복')) mixedSessionMatches += 1;
+      }
+      for (const m of activeMatches) {
+        if (m.title?.includes('혼복')) mixedSessionMatches += 1;
+      }
+      for (const m of queuedMatches) {
+        if (m.title?.includes('혼복')) mixedSessionMatches += 1;
+      }
+      const liveCourtCount =
+        courts.length > 0 ? courts.length : Math.max(1, normalized.courtCount || 1);
 
-    return {
-      ...baseOptions,
-      courtCount: liveCourtCount,
-      totalSessionMatches,
-      mixedSessionMatches,
-    };
-  };
+      return {
+        ...normalized,
+        courtCount: liveCourtCount,
+        totalSessionMatches,
+        mixedSessionMatches,
+      };
+    },
+    [allCompletedMatches, activeMatches, queuedMatches, courts.length, isRegularLoggedIn]
+  );
 
-  // 스페셜 게임이 대기열에 있을 때, 출전 차례 도래(오로라 표시) 시 대기열 젤 첫번째 순서(1순위)로 자동 이동시키고,
+  const enrichedOptions = useMemo(
+    () => getEnrichedOptions(options),
+    [getEnrichedOptions, options]
+  );
+
+  const handleOpenGenerateModal = useCallback(() => {
+    setShowGenerateModal(true);
+  }, []);
+
+  const handleOpenAssignQueueModal = useCallback((courtNum: number) => {
+    setAssignQueueModalCourt(courtNum);
+  }, []);
+
+  // 스페셜 게임이 대기열에 있을 때, 출전 차례 도래(오로라 표시) 시 대기열 하단에 고정되지 않고 들어갈 차례의 대기열 순서로 자동 이동시키고,
   // 아직 차례가 되지 않은 스페셜 게임은 항상 대기열 최하단에 위치하도록 모든 상태 변화에 반응하여 정렬 유지
   useEffect(() => {
     if (!queuedMatches.some((m) => Boolean(m.isSpecialMatch))) return;
@@ -2045,7 +3658,7 @@ export default function App() {
         assignedPlayerIds = generated.assignedPlayerIds;
       }
 
-      const now = Date.now();
+      const now = getServerNow();
       const targetCourt = courts.find((c) => Number(c.courtNumber) === Number(courtNumber));
       const matchWithTime: CourtMatch = {
         ...match,
@@ -2111,7 +3724,35 @@ export default function App() {
 
   // Clear match from court back to empty state
   const handleClearCourtMatch = (courtNumber: number) => {
-    setActiveMatches((prev) => prev.filter((m) => m.courtNumber !== courtNumber));
+    const cNum = Number(courtNumber);
+    const cleared = activeMatches.find((m) => Number(m.courtNumber) === cNum);
+    setActiveMatches((prev) => prev.filter((m) => Number(m.courtNumber) !== cNum));
+    if (cleared) {
+      const now = getServerNow();
+      const clearedPlayerIds = [
+        cleared.teamA.player1Id,
+        cleared.teamA.player2Id,
+        cleared.teamB.player1Id,
+        cleared.teamB.player2Id,
+      ].filter((pid): pid is string => {
+        if (!pid) return false;
+        const assignedAt = cleared.playerAssignedAt?.[pid] ?? cleared.startedAt ?? 0;
+        return assignedAt > 0 && now - assignedAt >= 60_000;
+      });
+      if (clearedPlayerIds.length > 0) {
+        const returnedSet = new Set(clearedPlayerIds);
+        setPlayers((prev) =>
+          prev.map((p) => (returnedSet.has(p.id) ? { ...p, waitingSince: now } : p))
+        );
+      }
+    }
+    if (cleared && selectedSwap?.matchId === cleared.id) {
+      setSelectedSwap(null);
+    }
+    if (cleared && gameListSwapSelection?.matchId === cleared.id) {
+      setGameListSwapSelection(null);
+    }
+    setConflictMatchTargetCourts({});
   };
 
   // Revert court to previous match team (전 경기 팀으로 되돌리기)
@@ -2149,12 +3790,12 @@ export default function App() {
       if (currentActive) {
         const returnedToQueue: CourtMatch = {
           ...currentActive,
-          id: currentActive.id.startsWith('queued-') ? currentActive.id : `queued-${Date.now()}`,
+          id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           courtNumber: 0,
           courtName: undefined,
           status: 'queued',
           title: currentActive.title || `대기 복귀 경기`,
-          startedAt: currentActive.startedAt || Date.now(),
+          startedAt: currentActive.startedAt || getServerNow(),
           completedAt: undefined,
           winner: undefined,
         };
@@ -2182,7 +3823,7 @@ export default function App() {
         'gray'
       );
 
-      const restoreNow = Date.now();
+      const restoreNow = getServerNow();
       setCourts((prevCourts) =>
         prevCourts.map((c) => {
           if (Number(c.courtNumber) !== cNum) return c;
@@ -2209,12 +3850,12 @@ export default function App() {
       if (currentActive) {
         const returnedToQueue: CourtMatch = {
           ...currentActive,
-          id: currentActive.id.startsWith('queued-') ? currentActive.id : `queued-${Date.now()}`,
+          id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           courtNumber: 0,
           courtName: undefined,
           status: 'queued',
           title: currentActive.title || `대기 복귀 경기`,
-          startedAt: currentActive.startedAt || Date.now(),
+          startedAt: currentActive.startedAt || getServerNow(),
           completedAt: undefined,
           winner: undefined,
         };
@@ -2246,20 +3887,24 @@ export default function App() {
     if (currentActive) {
       const returnedToQueue: CourtMatch = {
         ...currentActive,
-        id: currentActive.id.startsWith('queued-') ? currentActive.id : `queued-${Date.now()}`,
+        id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         courtNumber: 0,
         courtName: undefined,
         status: 'queued',
         title: currentActive.title || `대기 복귀 경기`,
-        startedAt: currentActive.startedAt || Date.now(),
+        startedAt: currentActive.startedAt || getServerNow(),
         completedAt: undefined,
         winner: undefined,
       };
+      const nextActiveForOrder: CourtMatch[] = [
+        ...activeMatches.filter((m) => Number(m.courtNumber) !== cNum),
+        { ...prevMatch, status: 'in_progress' },
+      ];
       setQueuedMatches((prev) =>
         orderQueuedMatchesWithSpecial(
           [returnedToQueue, ...prev],
           players,
-          activeMatches,
+          nextActiveForOrder,
           getEnrichedOptions(options)
         )
       );
@@ -2288,7 +3933,7 @@ export default function App() {
         ? rotateQueueToFirstRedCone(revertedCones, revertedIdx)
         : { cones: revertedCones, currentConeIndex: revertedIdx };
 
-    const restoreNow = Date.now();
+    const restoreNow = getServerNow();
     if (finalConeState.cones.length > 0) {
       setCourts((prevCourts) =>
         prevCourts.map((c) => {
@@ -2439,7 +4084,7 @@ export default function App() {
       );
 
       // Map generated matches to the actual court numbers of available red courts
-      const baseNow = Date.now();
+      const baseNow = getServerNow();
       const mappedMatches = result.matches.map((m, idx) => {
         const assignedCourt = ourAvailableCourts[idx] || courts[idx];
         const matchNow = baseNow + idx;
@@ -2529,6 +4174,18 @@ export default function App() {
     const matchToSend = queuedMatches.find((m) => m.id === matchId);
     if (!matchToSend) return 'invalid';
 
+    const exclusionViolation = getMatchExclusionViolationMessage([
+      matchToSend.teamA.player1Id,
+      matchToSend.teamA.player2Id,
+      matchToSend.teamB.player1Id,
+      matchToSend.teamB.player2Id,
+    ]);
+    if (exclusionViolation) {
+      soundEffects.playScorePoint();
+      setAppAlertMessage(exclusionViolation);
+      return 'invalid';
+    }
+
     if (
       matchToSend.isSpecialMatch &&
       !isSpecialMatchTurnReady(
@@ -2543,7 +4200,7 @@ export default function App() {
       return 'invalid';
     }
 
-    const sendNow = Date.now();
+    const sendNow = getServerNow();
     const displayCourtName = formatCourtName(extractCourtNumberLabel(targetCourt?.name, cNum));
 
     // Check if court already has an existing active match
@@ -2838,6 +4495,16 @@ export default function App() {
     });
   };
 
+  // Helper to validate that a 4-player court/match group does not contain mutually excluded members
+  const getMatchExclusionViolationMessage = (playerIds: string[]): string | null => {
+    const group = playerIds
+      .map((id) => players.find((p) => p.id === id))
+      .filter((p): p is Player => Boolean(p));
+    const excludedPairs = getExcludedPairsInGroup(group);
+    if (excludedPairs.length === 0) return null;
+    return `매칭 차단으로 설정된 회원(${formatExcludedPairsMessage(excludedPairs)})은 같은 코트에 배정할 수 없습니다.\n전체 회원 관리의 매칭 차단에서 해제 후 이용해 주세요.`;
+  };
+
   // Swap a player between an active court match and a queued match (진행 중인 코트 ↔ 대기열 선수 맞교체)
   const handleSwapActiveAndQueued = (
     activeMatchId: string,
@@ -2864,7 +4531,17 @@ export default function App() {
     ].filter((id) => id !== queuedPlayerId);
 
     if (activeOtherIds.includes(queuedPlayerId) || queuedOtherIds.includes(activePlayerId)) {
-      alert('같은 선수가 있습니다');
+      soundEffects.playScorePoint();
+      setAppAlertMessage('같은 선수가 있습니다.');
+      return;
+    }
+
+    const violation =
+      getMatchExclusionViolationMessage([...activeOtherIds, queuedPlayerId]) ||
+      getMatchExclusionViolationMessage([...queuedOtherIds, activePlayerId]);
+    if (violation) {
+      soundEffects.playScorePoint();
+      setAppAlertMessage(violation);
       return;
     }
 
@@ -2933,7 +4610,8 @@ export default function App() {
         benchPlayer.specialStatus === 'lesson' ||
         isPlayerLastMatchCompleted(benchPlayer)
       ) {
-        alert(
+        soundEffects.playScorePoint();
+        setAppAlertMessage(
           benchPlayer.specialStatus === 'resting'
             ? `${benchPlayer.name} 선수는 현재 휴식중입니다. (교체 불가)`
             : benchPlayer.specialStatus === 'lesson'
@@ -2953,7 +4631,10 @@ export default function App() {
               m.teamB.player2Id === benchPlayerId
           ))
       ) {
-        alert(`${benchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`);
+        soundEffects.playScorePoint();
+        setAppAlertMessage(
+          `${benchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`
+        );
         return;
       }
     }
@@ -2966,11 +4647,19 @@ export default function App() {
     ].filter((id) => id !== activePlayerId);
 
     if (otherCourtIds.includes(benchPlayerId)) {
-      alert('같은 선수가 있습니다');
+      soundEffects.playScorePoint();
+      setAppAlertMessage('같은 선수가 있습니다.');
       return;
     }
 
-    const now = Date.now();
+    const violation = getMatchExclusionViolationMessage([...otherCourtIds, benchPlayerId]);
+    if (violation) {
+      soundEffects.playScorePoint();
+      setAppAlertMessage(violation);
+      return;
+    }
+
+    const now = getServerNow();
     const nextActive = activeMatches.map((m) => {
       if (m.id !== activeMatchId) return m;
       const teamA = { ...m.teamA };
@@ -2991,7 +4680,17 @@ export default function App() {
       };
     });
 
+    const removedAssignedAt =
+      activeMatch.playerAssignedAt?.[activePlayerId] ?? activeMatch.startedAt ?? 0;
+    const shouldResetRemovedWaiting =
+      removedAssignedAt > 0 && now - removedAssignedAt >= 60_000;
+
     setActiveMatches(nextActive);
+    if (shouldResetRemovedWaiting) {
+      setPlayers((prev) =>
+        prev.map((p) => (p.id === activePlayerId ? { ...p, waitingSince: now } : p))
+      );
+    }
     applyManualInterventionReconciliation(
       [activePlayerId, benchPlayerId],
       nextActive,
@@ -3029,13 +4728,23 @@ export default function App() {
         ].filter((id) => id !== playerId2);
 
         if (m1OtherIds.includes(playerId2) || m2OtherIds.includes(playerId1)) {
-          alert('같은 선수가 있습니다');
+          soundEffects.playScorePoint();
+          setAppAlertMessage('같은 선수가 있습니다.');
+          return;
+        }
+
+        const violation =
+          getMatchExclusionViolationMessage([...m1OtherIds, playerId2]) ||
+          getMatchExclusionViolationMessage([...m2OtherIds, playerId1]);
+        if (violation) {
+          soundEffects.playScorePoint();
+          setAppAlertMessage(violation);
           return;
         }
       }
     }
 
-    const now = Date.now();
+    const now = getServerNow();
     const nextActive = activeMatches.map((m) => {
       if (matchId1 === matchId2) {
         if (m.id !== matchId1) return m;
@@ -3135,7 +4844,8 @@ export default function App() {
         benchPlayer.specialStatus === 'lesson' ||
         isPlayerLastMatchCompleted(benchPlayer)
       ) {
-        alert(
+        soundEffects.playScorePoint();
+        setAppAlertMessage(
           benchPlayer.specialStatus === 'resting'
             ? `${benchPlayer.name} 선수는 현재 휴식중입니다. (교체 불가)`
             : benchPlayer.specialStatus === 'lesson'
@@ -3155,7 +4865,10 @@ export default function App() {
               m.teamB.player2Id === benchPlayerId
           ))
       ) {
-        alert(`${benchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`);
+        soundEffects.playScorePoint();
+        setAppAlertMessage(
+          `${benchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`
+        );
         return;
       }
     }
@@ -3170,7 +4883,15 @@ export default function App() {
       ].filter((id) => id !== queuedPlayerId);
 
       if (otherIds.includes(benchPlayerId)) {
-        alert('같은 선수가 있습니다');
+        soundEffects.playScorePoint();
+        setAppAlertMessage('같은 선수가 있습니다.');
+        return;
+      }
+
+      const violation = getMatchExclusionViolationMessage([...otherIds, benchPlayerId]);
+      if (violation) {
+        soundEffects.playScorePoint();
+        setAppAlertMessage(violation);
         return;
       }
     }
@@ -3211,7 +4932,8 @@ export default function App() {
   ) => {
     if (matchId1 === matchId2) {
       if (playerId1 === playerId2) {
-        alert('같은 선수가 있습니다');
+        soundEffects.playScorePoint();
+        setAppAlertMessage('같은 선수가 있습니다.');
         return;
       }
     } else {
@@ -3233,7 +4955,17 @@ export default function App() {
         ].filter((id) => id !== playerId2);
 
         if (m1OtherIds.includes(playerId2) || m2OtherIds.includes(playerId1)) {
-          alert('같은 선수가 있습니다');
+          soundEffects.playScorePoint();
+          setAppAlertMessage('같은 선수가 있습니다.');
+          return;
+        }
+
+        const violation =
+          getMatchExclusionViolationMessage([...m1OtherIds, playerId2]) ||
+          getMatchExclusionViolationMessage([...m2OtherIds, playerId1]);
+        if (violation) {
+          soundEffects.playScorePoint();
+          setAppAlertMessage(violation);
           return;
         }
       }
@@ -3352,8 +5084,12 @@ export default function App() {
     }
   };
 
-  // Generate a Special Game with 4 specifically selected players (대기열 가장 아래 고정, 배정 순서 도달 시 오로라 활성화)
-  const handleGenerateSpecialGameWithSelected = (selectedPlayerIds: string[]) => {
+  // Generate a Special Game with 4 specifically selected players (차례 대기 시 하단 유지, 출전 차례 도달 시 해당 대기열 순서로 자동 이동)
+  const handleGenerateSpecialGameWithSelected = (selectedPlayerIds: string[]): boolean => {
+    if (!isRegularLoggedIn) {
+      handleShowLoginRequiredAlert();
+      return false;
+    }
     try {
       const specialMatch = createSpecialMatchFromSelectedPlayers(
         selectedPlayerIds,
@@ -3371,9 +5107,12 @@ export default function App() {
         )
       );
       soundEffects.playWhistle();
+      return true;
     } catch (err: unknown) {
+      soundEffects.playScorePoint();
       const message = err instanceof Error ? err.message : '스페셜 게임 생성에 실패했습니다.';
       setAppAlertMessage(message);
+      return false;
     }
   };
 
@@ -3393,7 +5132,7 @@ export default function App() {
       ],
       allKnownPlayersMap
     );
-    const doneNow = Date.now();
+    const doneNow = getServerNow();
     const completedMatch: CourtMatch = {
       ...targetMatch,
       courtName: formatCourtName(extractCourtNumberLabel(targetCourt?.name, courtNumber)),
@@ -3460,7 +5199,22 @@ export default function App() {
     const targetMatch = queuedMatches.find((m) => m.id === matchId);
     if (!targetMatch) return;
 
-    const now = Date.now();
+    if (
+      targetMatch.isSpecialMatch &&
+      !isSpecialMatchTurnReady(
+        targetMatch,
+        players,
+        activeMatches,
+        queuedMatches,
+        getEnrichedOptions(options)
+      )
+    ) {
+      soundEffects.playScorePoint();
+      setAppAlertMessage('아직 스페셜 게임 배정 순서가 도래하지 않았습니다.');
+      return;
+    }
+
+    const now = getServerNow();
     const targetCourt = courts.find((c) => Number(c.courtNumber) === Number(courtNumber));
     const assignedMatch: CourtMatch = {
       ...targetMatch,
@@ -3563,13 +5317,182 @@ export default function App() {
     );
   };
 
-  // Complete All Matches
+  // Complete All Matches (batched cleanly without stale closures)
   const handleCompleteAllMatches = () => {
-    activeMatches.forEach((m) => {
-      if (m.status !== 'completed') {
-        handleCompleteMatch(m.id);
-      }
+    const ongoingMatches = activeMatches.filter((m) => m.status !== 'completed');
+    if (ongoingMatches.length === 0) return;
+
+    const doneNow = getServerNow();
+    const completedBatch: CourtMatch[] = ongoingMatches.map((m, idx) => {
+      const targetCourt = courts.find((c) => Number(c.courtNumber) === Number(m.courtNumber));
+      const matchSnapshots = buildPlayerSnapshots(
+        [m.teamA.player1Id, m.teamA.player2Id, m.teamB.player1Id, m.teamB.player2Id],
+        allKnownPlayersMap
+      );
+      return {
+        ...m,
+        courtName: formatCourtName(extractCourtNumberLabel(targetCourt?.name, m.courtNumber)),
+        status: 'completed',
+        completedAt: doneNow + idx,
+        elapsedSeconds: m.startedAt
+          ? Math.max(0, Math.floor((doneNow - m.startedAt) / 1000))
+          : undefined,
+        playerSnapshots: matchSnapshots,
+      };
     });
+
+    const completedMatchIds = new Set(ongoingMatches.map((m) => m.id));
+    const completedCourtNums = new Set(ongoingMatches.map((m) => Number(m.courtNumber)));
+    const allCompletedPlayerIds = new Set<string>();
+    ongoingMatches.forEach((m) => {
+      [m.teamA.player1Id, m.teamA.player2Id, m.teamB.player1Id, m.teamB.player2Id]
+        .filter(Boolean)
+        .forEach((id) => allCompletedPlayerIds.add(id));
+    });
+
+    const applyBatchToPlayer = (p: Player): Player => {
+      let updated = p;
+      let playedInBatch = false;
+      ongoingMatches.forEach((m) => {
+        const pA1 = m.teamA.player1Id;
+        const pA2 = m.teamA.player2Id;
+        const pB1 = m.teamB.player1Id;
+        const pB2 = m.teamB.player2Id;
+        const teamAIds = new Set([pA1, pA2]);
+        const courtIds = new Set([pA1, pA2, pB1, pB2].filter(Boolean));
+        if (!courtIds.has(updated.id)) return;
+        playedInBatch = true;
+        const isTeamA = teamAIds.has(updated.id);
+        const partnerId = isTeamA
+          ? updated.id === pA1
+            ? pA2
+            : pA1
+          : updated.id === pB1
+          ? pB2
+          : pB1;
+        const opponents = isTeamA ? [pB1, pB2].filter(Boolean) : [pA1, pA2].filter(Boolean);
+
+        const newPartnerHistory = { ...(updated.partnerHistory || {}) };
+        if (partnerId) {
+          newPartnerHistory[partnerId] = (newPartnerHistory[partnerId] || 0) + 1;
+        }
+        const newOpponentHistory = { ...(updated.opponentHistory || {}) };
+        opponents.forEach((oppId) => {
+          newOpponentHistory[oppId] = (newOpponentHistory[oppId] || 0) + 1;
+        });
+
+        const isWin = isTeamA ? m.winner === 'teamA' : m.winner === 'teamB';
+        const isLoss = isTeamA ? m.winner === 'teamB' : m.winner === 'teamA';
+        const pointsWon = isTeamA ? m.teamA.score || 0 : m.teamB.score || 0;
+        const pointsLost = isTeamA ? m.teamB.score || 0 : m.teamA.score || 0;
+        const prevGamesPlayed = updated.gamesPlayed || 0;
+        const ensuredInitialGamesPlayed =
+          updated.specialStatus === 'last_match' && updated.lastMatchInitialGamesPlayed === undefined
+            ? prevGamesPlayed
+            : updated.lastMatchInitialGamesPlayed;
+
+        updated = {
+          ...updated,
+          gamesPlayed: prevGamesPlayed + 1,
+          lastMatchInitialGamesPlayed: ensuredInitialGamesPlayed,
+          consecutiveRestRounds: 0,
+          partnerHistory: newPartnerHistory,
+          opponentHistory: newOpponentHistory,
+          lastPartnerId: partnerId || updated.lastPartnerId,
+          lastOpponentIds: opponents.length > 0 ? opponents : updated.lastOpponentIds,
+          wins: (updated.wins || 0) + (isWin ? 1 : 0),
+          losses: (updated.losses || 0) + (isLoss ? 1 : 0),
+          totalPointsWon: (updated.totalPointsWon || 0) + pointsWon,
+          totalPointsLost: (updated.totalPointsLost || 0) + pointsLost,
+        };
+      });
+
+      if (playedInBatch) return updated;
+      if (
+        !allCompletedPlayerIds.has(updated.id) &&
+        updated.isActive &&
+        !updated.attendancePending &&
+        updated.specialStatus !== 'resting' &&
+        updated.specialStatus !== 'lesson' &&
+        updated.specialStatus !== 'exited' &&
+        !isPlayerLastMatchCompleted(updated)
+      ) {
+        return { ...updated, consecutiveRestRounds: (updated.consecutiveRestRounds || 0) + 1 };
+      }
+      return updated;
+    };
+
+    setActiveMatches((prev) => prev.filter((m) => !completedMatchIds.has(m.id)));
+    setPlayers((prev) => prev.map(applyBatchToPlayer));
+    setArchivedPlayers((prev) => {
+      const updated = { ...prev };
+      Object.keys(updated).forEach((pid) => {
+        updated[pid] = applyBatchToPlayer(updated[pid]);
+      });
+      saveArchivedPlayersToStorage(updated);
+      return updated;
+    });
+
+    setRoundHistory((prevHistory) => {
+      let nextHistory = [...prevHistory];
+      completedBatch.forEach((completedMatch) => {
+        const roundNum = completedMatch.round || 1;
+        const existingRoundIndex = nextHistory.findIndex((r) => r.roundNumber === roundNum);
+        if (existingRoundIndex >= 0) {
+          const existingRound = nextHistory[existingRoundIndex];
+          const matchExists = existingRound.matches.some((m) => m.id === completedMatch.id);
+          const updatedMatches = matchExists
+            ? existingRound.matches.map((m) => (m.id === completedMatch.id ? completedMatch : m))
+            : [...existingRound.matches, completedMatch];
+          nextHistory[existingRoundIndex] = {
+            ...existingRound,
+            matches: updatedMatches,
+            timestamp: doneNow,
+          };
+        } else {
+          nextHistory = [
+            ...nextHistory,
+            {
+              roundNumber: roundNum,
+              matches: [completedMatch],
+              restingPlayerIds: restingPlayers.map((p) => p.id),
+              timestamp: doneNow,
+            },
+          ];
+        }
+      });
+      return nextHistory;
+    });
+
+    setCourts((prevCourts) =>
+      prevCourts.map((c) => {
+        if (!completedCourtNums.has(Number(c.courtNumber))) return c;
+        const cones = c.cones || [];
+        if (cones.length === 0) return { ...c, turnStartedAt: doneNow };
+        const { cones: rotatedCones, currentConeIndex: nextIdx, prevCone } = advanceConeTurnQueue(
+          cones,
+          c.currentConeIndex || 0
+        );
+        const nextHistory = prevCone
+          ? [
+              ...(c.turnHistory || []),
+              { prevConeId: prevCone.id, prevTurnColor: prevCone.color },
+            ]
+          : c.turnHistory || [];
+        return {
+          ...c,
+          cones: rotatedCones,
+          currentConeIndex: nextIdx,
+          turnStartedAt: doneNow,
+          turnHistory: nextHistory,
+        };
+      })
+    );
+
+    setSelectedSwap(null);
+    setGameListSwapSelection(null);
+    setConflictMatchTargetCourts({});
+    soundEffects.playWhistle();
   };
 
   // Cancel Swap / Selection
@@ -3602,7 +5525,8 @@ export default function App() {
           targetBenchPlayer.specialStatus === 'lesson' ||
           isPlayerLastMatchCompleted(targetBenchPlayer)
         ) {
-          alert(
+          soundEffects.playScorePoint();
+          setAppAlertMessage(
             targetBenchPlayer.specialStatus === 'resting'
               ? `${targetBenchPlayer.name} 선수는 현재 휴식중입니다. (교체 불가)`
               : targetBenchPlayer.specialStatus === 'lesson'
@@ -3612,7 +5536,8 @@ export default function App() {
           return;
         }
         if (targetBenchPlayer.specialStatus === 'last_match' && isAlreadyInQueueOrCourt) {
-          alert(
+          soundEffects.playScorePoint();
+          setAppAlertMessage(
             `${targetBenchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`
           );
           return;
@@ -3632,12 +5557,13 @@ export default function App() {
         ].filter((id) => id !== currentSlotId);
 
         if (otherCourtIds.includes(playerId)) {
-          alert('같은 선수가 있습니다');
+          soundEffects.playScorePoint();
+          setAppAlertMessage('같은 선수가 있습니다.');
           return;
         }
       }
 
-      const now = Date.now();
+      const now = getServerNow();
       const nextActive = activeMatches.map((m) => {
         if (m.id !== matchId) return m;
         const updatedTeam = { ...m[team] };
@@ -3732,7 +5658,8 @@ export default function App() {
             benchPlayer.specialStatus === 'lesson' ||
             isPlayerLastMatchCompleted(benchPlayer)
           ) {
-            alert(
+            soundEffects.playScorePoint();
+            setAppAlertMessage(
               benchPlayer.specialStatus === 'resting'
                 ? `${benchPlayer.name} 선수는 현재 휴식중입니다. (교체 불가)`
                 : benchPlayer.specialStatus === 'lesson'
@@ -3753,7 +5680,8 @@ export default function App() {
                 m.teamB.player2Id === benchPlayerId
             );
           if (benchPlayer.specialStatus === 'last_match' && isAlreadyInQueueOrCourt) {
-            alert(
+            soundEffects.playScorePoint();
+            setAppAlertMessage(
               `${benchPlayer.name} 선수는 마지막판 상태로 이미 다른 경기(코트/대기열)에 배정되어 있습니다. (중복 배정 불가)`
             );
             setSelectedSwap(null);
@@ -3775,13 +5703,23 @@ export default function App() {
           ].filter((id) => id !== currentSlotId);
 
           if (otherCourtIds.includes(benchPlayerId)) {
-            alert('같은 선수가 있습니다');
+            soundEffects.playScorePoint();
+            setAppAlertMessage('같은 선수가 있습니다.');
+            return;
+          }
+
+          const violation = getMatchExclusionViolationMessage([...otherCourtIds, benchPlayerId]);
+          if (violation) {
+            soundEffects.playScorePoint();
+            setAppAlertMessage(violation);
+            setSelectedSwap(null);
+            setSelectedBenchPlayerIds([]);
             return;
           }
         }
 
         // Swap court slot with this single bench player!
-        const now = Date.now();
+        const now = getServerNow();
         const nextActive = activeMatches.map((m) => {
           if (m.id !== matchId) return m;
           const updatedTeam = { ...m[team] };
@@ -3800,7 +5738,21 @@ export default function App() {
           };
         });
 
+        const removedAssignedAt =
+          currentSlotId && targetMatch
+            ? targetMatch.playerAssignedAt?.[currentSlotId] ?? targetMatch.startedAt ?? 0
+            : 0;
+        const shouldResetRemovedWaiting =
+          Boolean(currentSlotId) &&
+          removedAssignedAt > 0 &&
+          now - removedAssignedAt >= 60_000;
+
         setActiveMatches(nextActive);
+        if (shouldResetRemovedWaiting && currentSlotId) {
+          setPlayers((prev) =>
+            prev.map((p) => (p.id === currentSlotId ? { ...p, waitingSince: now } : p))
+          );
+        }
         applyManualInterventionReconciliation(
           currentSlotId ? [currentSlotId, benchPlayerId] : [benchPlayerId],
           nextActive,
@@ -3859,13 +5811,24 @@ export default function App() {
             ].filter((id) => id !== slot2.playerId);
 
             if (m1OtherIds.includes(slot2.playerId) || m2OtherIds.includes(slot1.playerId)) {
-              alert('같은 선수가 있습니다');
+              soundEffects.playScorePoint();
+              setAppAlertMessage('같은 선수가 있습니다.');
+              return;
+            }
+
+            const violation =
+              getMatchExclusionViolationMessage([...m1OtherIds, slot2.playerId]) ||
+              getMatchExclusionViolationMessage([...m2OtherIds, slot1.playerId]);
+            if (violation) {
+              soundEffects.playScorePoint();
+              setAppAlertMessage(violation);
+              setSelectedSwap(null);
               return;
             }
           }
         }
 
-        const now = Date.now();
+        const now = getServerNow();
         const nextActive = activeMatches.map((m) => {
           let updated = { ...m };
           if (m.id === slot1.matchId) {
@@ -3936,7 +5899,7 @@ export default function App() {
 
   // Helper to execute assignment of selected bench players to a target court
   const executeAssignBenchToCourt = (courtNum: number, existingCourtInfo?: CourtInfo) => {
-    const assignNow = Date.now();
+    const assignNow = getServerNow();
     // Ensure court's active cone is set to RED so our club match is immediately active
     setCourts((prev) =>
       prev.map((c) => {
@@ -3977,7 +5940,7 @@ export default function App() {
         activeMatches
       );
 
-      const now = Date.now();
+      const now = getServerNow();
       const targetCourt = existingCourtInfo || courts.find((c) => c.courtNumber === courtNum);
       const matchWithCourtName: CourtMatch = {
         ...match,
@@ -4220,6 +6183,10 @@ export default function App() {
     playerId: string,
     status: 'resting' | 'lesson' | 'last_match' | 'exited' | null
   ) => {
+    if (!isRegularLoggedIn && status !== null) {
+      handleShowLoginRequiredAlert();
+      return;
+    }
     const now = Date.now();
     const currentTarget = players.find((p) => p.id === playerId);
     let computedRestOffset: number | undefined =
@@ -4256,6 +6223,7 @@ export default function App() {
         const isClearing = checkIsClearingStatus(p);
         const wasResting = p.specialStatus === 'resting';
         const wasLesson = p.specialStatus === 'lesson';
+        const wasExited = p.specialStatus === 'exited' || isPlayerLastMatchCompleted(p);
 
         if (isClearing) {
           const { specialStatus, lastMatchInitialGamesPlayed, ...rest } = p;
@@ -4292,6 +6260,12 @@ export default function App() {
               restStartGamesPlayed: p.gamesPlayed || 0,
               consecutiveRestRounds: Math.max(1, p.consecutiveRestRounds || 1),
               initialAssignedOffset: 0,
+            };
+          }
+          if (wasExited) {
+            return {
+              ...rest,
+              waitingSince: now,
             };
           }
           return rest;
@@ -4511,10 +6485,14 @@ export default function App() {
 
 
   const handleSaveOptions = (newOptions: MatchOptions) => {
-    const syncedOptions: MatchOptions = {
-      ...newOptions,
-      courtCount: courts.length,
-    };
+    const syncedOptions: MatchOptions = enforceGuestMatchOptions(
+      {
+        ...newOptions,
+        courtCount: courts.length,
+      },
+      isRegularLoggedIn,
+      courts.length
+    );
     setOptions(syncedOptions);
     setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(syncedOptions));
   };
@@ -4574,7 +6552,7 @@ export default function App() {
     setResetEpoch((prev) => prev + 1);
 
     if (type === 'matches_only') {
-      const resetNow = Date.now();
+      const resetNow = getServerNow();
       const resetPlayers: Player[] = players.map((p, idx) => {
         const isCurrentlyBreak = p.specialStatus === 'resting' || p.specialStatus === 'lesson';
         return {
@@ -4588,6 +6566,7 @@ export default function App() {
           manualInterventionExempt: undefined,
           restStartedAt: isCurrentlyBreak ? resetNow : undefined,
           restEndedAt: undefined,
+          waitingSince: undefined,
           restStartGamesPlayed: isCurrentlyBreak ? 0 : undefined,
           lastMatchInitialGamesPlayed: p.specialStatus === 'last_match' ? 0 : undefined,
           wins: 0,
@@ -4640,13 +6619,15 @@ export default function App() {
         LOCAL_STORAGE_KEY_HISTORY,
         LOCAL_STORAGE_KEY_ARCHIVED_PLAYERS,
       ]);
+      clearWaitingClockState(waitingClockScopeKey, resetNow);
     } else {
       // Full reset back to clean empty state (전체 완전 초기화: 모든 참가자 명단, 코트 설정, 대진기록 다 지움, 샘플 데이터도 안남김 / 단 기기 내부 전체 회원은 안전하게 보존)
       const resetOptions: MatchOptions = {
         mode: 'balanced',
+        genderPriority: 'none',
         courtCount: 0,
-        avoidConsecutiveRests: true,
-        avoidDuplicatePartners: true,
+        avoidConsecutiveRests: isRegularLoggedIn,
+        avoidDuplicatePartners: isRegularLoggedIn,
       };
       const defaultMeetupName = '🏸 배드민턴 클럽 정기 모임';
 
@@ -4688,6 +6669,7 @@ export default function App() {
         LOCAL_STORAGE_KEY_OPTIONS,
         LOCAL_STORAGE_KEY_NAME,
       ]);
+      clearWaitingClockState(waitingClockScopeKey);
     }
   };
 
@@ -4702,16 +6684,21 @@ export default function App() {
     setShowGenerateModal(false);
     setResetEpoch((prev) => prev + 1);
 
-    const now = Date.now();
+    const now = getServerNow();
     const defaultOptions: MatchOptions = {
       mode: 'balanced',
+      genderPriority: 'none',
       courtCount: 0,
-      avoidConsecutiveRests: true,
-      avoidDuplicatePartners: true,
+      avoidConsecutiveRests: isRegularLoggedIn,
+      avoidDuplicatePartners: isRegularLoggedIn,
     };
     const defaultMeetupName = '🏸 배드민턴 클럽 정기 모임';
 
-    const nextPlayers = snapshot?.players ? [...snapshot.players] : [];
+    const rawNextPlayers = snapshot?.players ? [...snapshot.players] : [];
+    const nextPlayers = syncPlayerExclusionsWithMasterMembers(
+      rawNextPlayers,
+      masterMembers
+    ).updatedPlayers;
     const nextCourts = snapshot?.courts
       ? snapshot.courts.map((c: CourtInfo) => ({
           ...c,
@@ -4726,7 +6713,11 @@ export default function App() {
     const nextRoundHistory = snapshot?.roundHistory ? [...snapshot.roundHistory] : [];
     const nextArchivedPlayers = snapshot?.archivedPlayers ? { ...snapshot.archivedPlayers } : {};
     const nextOptions = snapshot?.options
-      ? { ...defaultOptions, ...snapshot.options }
+      ? enforceGuestMatchOptions(
+          { ...defaultOptions, ...snapshot.options },
+          isRegularLoggedIn,
+          0
+        )
       : defaultOptions;
     const nextMeetupName = snapshot?.meetupName || defaultMeetupName;
 
@@ -4758,22 +6749,60 @@ export default function App() {
       LOCAL_STORAGE_KEY_OPTIONS,
       LOCAL_STORAGE_KEY_NAME,
     ]);
-  }, []);
+  }, [isRegularLoggedIn, masterMembers]);
 
   // [오늘 운동으로 이동]: 캘린더로 켜졌던 전 운동 기록을 집어넣고 당일 운동 기록으로 복귀
   const handleReturnToTodayWorkout = useCallback(() => {
-    const todayDateKey = formatDateKey(new Date());
+    const now = new Date();
+    const todayDateKey = formatDateKey(now);
+
+    if (viewingWorkoutDate !== null) {
+      const currentViewingSnapshot: DailyWorkoutRecord = {
+        date: viewingWorkoutDate,
+        updatedAt: now.getTime(),
+        meetupName,
+        players,
+        courts,
+        activeMatches,
+        queuedMatches,
+        roundHistory,
+        archivedPlayers,
+        options,
+      };
+      const updated = upsertDailyWorkoutRecord(viewingWorkoutDate, currentViewingSnapshot, {
+        preserveExistingIfEmpty: false,
+        removeIfEmpty: true,
+        now,
+      });
+      savePreMidnightRecord(viewingWorkoutDate, currentViewingSnapshot, now, {
+        skipTimestampFilter: true,
+      });
+      setWorkoutRecords(updated);
+    }
+
     const stashedToday = loadTodayLiveStash();
-    const latestRecords = loadWorkoutRecords();
+    const latestRecords = loadWorkoutRecords(now);
     const todaySnapshot = stashedToday || latestRecords[todayDateKey] || null;
 
+    justRestoredBackupRef.current = true;
     setViewingWorkoutDate(null);
     saveViewingWorkoutDate(null);
     clearTodayLiveStash();
 
     applyWorkoutSnapshotToApp(todaySnapshot);
     setShowWorkoutCalendarModal(false);
-  }, [applyWorkoutSnapshotToApp]);
+  }, [
+    viewingWorkoutDate,
+    meetupName,
+    players,
+    courts,
+    activeMatches,
+    queuedMatches,
+    roundHistory,
+    archivedPlayers,
+    options,
+    applyWorkoutSnapshotToApp,
+  ]);
 
   // 캘린더에서 특정 날짜 클릭(터치) 시 해당 날짜로 저장된 운동 기록 켜기
   const handleSelectWorkoutDate = useCallback(
@@ -4814,18 +6843,44 @@ export default function App() {
           options,
         };
         saveTodayLiveStash(liveSnapshot);
-        if (isWorkoutSnapshotNonEmpty(liveSnapshot) && (!isZeroToFour || startedEarly)) {
+        if (!isZeroToFour || startedEarly) {
           const updated = upsertDailyWorkoutRecord(todayDateKey, liveSnapshot, {
-            preserveExistingIfEmpty: true,
+            preserveExistingIfEmpty: false,
+            removeIfEmpty: true,
             now,
           });
           setWorkoutRecords(updated);
         }
+      } else {
+        // 이미 다른 과거 날짜를 열람·수정 중이었다면 다른 날짜로 전환하기 직전 현재 과거 날짜의 최신 수정본을 확정 저장
+        const now = new Date();
+        const currentViewingSnapshot: DailyWorkoutRecord = {
+          date: viewingWorkoutDate,
+          updatedAt: now.getTime(),
+          meetupName,
+          players,
+          courts,
+          activeMatches,
+          queuedMatches,
+          roundHistory,
+          archivedPlayers,
+          options,
+        };
+        const updated = upsertDailyWorkoutRecord(viewingWorkoutDate, currentViewingSnapshot, {
+          preserveExistingIfEmpty: false,
+          removeIfEmpty: true,
+          now,
+        });
+        savePreMidnightRecord(viewingWorkoutDate, currentViewingSnapshot, now, {
+          skipTimestampFilter: true,
+        });
+        setWorkoutRecords(updated);
       }
 
       const latestRecords = loadWorkoutRecords();
       const targetRecord = latestRecords[targetDateKey] || null;
 
+      justRestoredBackupRef.current = true;
       setViewingWorkoutDate(targetDateKey);
       saveViewingWorkoutDate(targetDateKey);
       applyWorkoutSnapshotToApp(targetRecord);
@@ -4914,9 +6969,10 @@ export default function App() {
       // 4. 전체 완전 초기화 실행
       const resetOptions: MatchOptions = {
         mode: 'balanced',
+        genderPriority: 'none',
         courtCount: 0,
-        avoidConsecutiveRests: true,
-        avoidDuplicatePartners: true,
+        avoidConsecutiveRests: isRegularLoggedIn,
+        avoidDuplicatePartners: isRegularLoggedIn,
       };
       const defaultMeetupName = '🏸 배드민턴 클럽 정기 모임';
 
@@ -4958,6 +7014,7 @@ export default function App() {
         LOCAL_STORAGE_KEY_OPTIONS,
         LOCAL_STORAGE_KEY_NAME,
       ]);
+      clearWaitingClockState(waitingClockScopeKey);
     },
     [
       viewingWorkoutDate,
@@ -4970,6 +7027,8 @@ export default function App() {
       archivedPlayers,
       options,
       masterMembers,
+      waitingClockScopeKey,
+      isRegularLoggedIn,
     ]
   );
 
@@ -5039,6 +7098,7 @@ export default function App() {
 
   // 매 1초마다 AM 04:00 도달 여부, 당일 00:00~04:00 첫 운동 시작 시 면제 처리, 3분 카운트다운 만료 및 30분 재알림 체크
   useEffect(() => {
+    if (isCloudSessionHydrating) return;
     const tick = () => {
       const now = new Date();
       const nowMs = now.getTime();
@@ -5284,16 +7344,136 @@ export default function App() {
     archivedPlayers,
     options,
     executeFourAmArchiveAndFullReset,
+    isCloudSessionHydrating,
   ]);
+
+  // 코트 선수 배정·교체 시 해당 코트박스 5초간 노란색 깜빡임 트리거 (모든 메뉴/탭 전환 및 다중 기기 동기화 대응)
+  const prevCourtAssignContextRef = useRef<string | null>(null);
+  const prevCourtAssignSigsRef = useRef<Map<number, string>>(new Map());
+
+  useEffect(() => {
+    const contextKey = `${authUser?.id ?? 'guest'}::${viewingWorkoutDate ?? 'live'}`;
+    const nextSigs = new Map<number, string>();
+    const nextMatchByCourt = new Map<number, CourtMatch>();
+
+    for (const m of activeMatches) {
+      if (m.status === 'completed' || !hasAnyAssignedPlayer(m)) continue;
+      const cNum = Number(m.courtNumber);
+      if (!Number.isFinite(cNum)) continue;
+      nextSigs.set(cNum, buildCourtMatchAssignmentSignature(m));
+      nextMatchByCourt.set(cNum, m);
+    }
+
+    // 초기 진입, 계정/운동기록 날짜 전환, 또는 클라우드 초기 복원 중에는 기존 경기를 깜빡이지 않고 기준선만 저장
+    if (
+      isCloudSessionHydrating ||
+      prevCourtAssignContextRef.current === null ||
+      prevCourtAssignContextRef.current !== contextKey
+    ) {
+      if (prevCourtAssignContextRef.current !== contextKey) {
+        clearAllCourtAssignHighlights();
+      }
+      prevCourtAssignContextRef.current = contextKey;
+      prevCourtAssignSigsRef.current = nextSigs;
+      return;
+    }
+
+    initServerClockAutoSync();
+    const prevSigs = prevCourtAssignSigsRef.current;
+    const now = getServerNow();
+    const wasBoardEmpty = prevSigs.size === 0;
+
+    nextSigs.forEach((sig, cNum) => {
+      const prevSig = prevSigs.get(cNum);
+      if (prevSig === sig) return;
+
+      const match = nextMatchByCourt.get(cNum);
+      if (!match) return;
+
+      // 빈 보드에 과거 진행 중이던 경기가 한꺼번에 복원된 경우(15초 이상 경과)만 제외
+      if (wasBoardEmpty && typeof match.startedAt === 'number' && now - match.startedAt > 15_000) {
+        return;
+      }
+
+      triggerCourtAssignHighlight(cNum, match.id, COURT_ASSIGN_HIGHLIGHT_DURATION_MS);
+    });
+
+    prevSigs.forEach((_sig, cNum) => {
+      if (!nextSigs.has(cNum)) {
+        clearCourtAssignHighlight(cNum);
+      }
+    });
+
+    prevCourtAssignSigsRef.current = nextSigs;
+  }, [activeMatches, authUser?.id, viewingWorkoutDate, isCloudSessionHydrating]);
+
+  // 클라우드 복원 데이터가 모든 메뉴(코트현황/게임목록/참가자명단/대진기록/운동기록/4AM상태)에
+  // 완전히 커밋된 직후에만 실시간 서버 동기화를 활성화하여 로그인 직후 빈 상태 덮어쓰기를 원천 차단
+  useEffect(() => {
+    if (isRegularLoggedIn && hydratedCloudUserId && hydratedCloudUserId === authUser?.id) {
+      cloudSyncReadyRef.current = true;
+    }
+  }, [isRegularLoggedIn, hydratedCloudUserId, authUser?.id]);
+
+  // Clean up queued matches and stale selections when a player is deleted in PlayerManager
+  const handleDeletePlayerCleanup = useCallback(
+    (deletedPlayerId: string): number => {
+      const removedMatchIds = new Set<string>();
+      queuedMatches.forEach((m) => {
+        if (
+          m.teamA.player1Id === deletedPlayerId ||
+          m.teamA.player2Id === deletedPlayerId ||
+          m.teamB.player1Id === deletedPlayerId ||
+          m.teamB.player2Id === deletedPlayerId
+        ) {
+          removedMatchIds.add(m.id);
+        }
+      });
+
+      if (removedMatchIds.size > 0) {
+        setQueuedMatches((prev) => prev.filter((m) => !removedMatchIds.has(m.id)));
+        setConflictMatchTargetCourts((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          removedMatchIds.forEach((mid) => {
+            if (mid in next) {
+              delete next[mid];
+              changed = true;
+            }
+          });
+          return changed ? next : prev;
+        });
+      }
+
+      setSelectedBenchPlayerIds((prev) =>
+        prev.includes(deletedPlayerId) ? prev.filter((id) => id !== deletedPlayerId) : prev
+      );
+      setSelectedSwap((prev) =>
+        prev && (prev.playerId === deletedPlayerId || (prev.matchId && removedMatchIds.has(prev.matchId)))
+          ? null
+          : prev
+      );
+      setGameListSwapSelection((prev) =>
+        prev && (prev.playerId === deletedPlayerId || (prev.matchId && removedMatchIds.has(prev.matchId)))
+          ? null
+          : prev
+      );
+
+      return removedMatchIds.size;
+    },
+    [queuedMatches]
+  );
 
   // Reset Match History Only (대진 기록 초기화)
   const handleResetHistory = () => {
-    const resetNow = Date.now();
+    const resetNow = getServerNow();
     const hasOngoingOrQueued = activeMatches.length > 0 || queuedMatches.length > 0;
     const resetPlayers: Player[] = players.map((p, idx) => {
       const isCurrentlyBreak = p.specialStatus === 'resting' || p.specialStatus === 'lesson';
+      const wasExited = isPlayerLastMatchCompleted(p);
       return {
         ...p,
+        specialStatus: wasExited ? 'exited' : p.specialStatus,
         gamesPlayed: 0,
         registeredAt: hasOngoingOrQueued ? p.registeredAt : resetNow + idx,
         registeredBeforeFirstAssign: p.attendancePending
@@ -5311,8 +7491,9 @@ export default function App() {
         manualInterventionExempt: undefined,
         restStartedAt: isCurrentlyBreak ? resetNow : undefined,
         restEndedAt: undefined,
+        waitingSince: hasOngoingOrQueued ? p.waitingSince : undefined,
         restStartGamesPlayed: isCurrentlyBreak ? 0 : undefined,
-        lastMatchInitialGamesPlayed: p.specialStatus === 'last_match' ? 0 : undefined,
+        lastMatchInitialGamesPlayed: !wasExited && p.specialStatus === 'last_match' ? 0 : undefined,
         wins: 0,
         losses: 0,
         totalPointsWon: 0,
@@ -5349,6 +7530,9 @@ export default function App() {
     setDeviceStorageItem(LOCAL_STORAGE_KEY_COURTS, JSON.stringify(resetCourts));
     setDeviceStorageItem(LOCAL_STORAGE_KEY_HISTORY, JSON.stringify([]));
     saveArchivedPlayersToStorage(resetArchivedMap);
+    if (!hasOngoingOrQueued) {
+      clearWaitingClockState(waitingClockScopeKey, resetNow);
+    }
     markKeysAsExplicitlyReset([
       LOCAL_STORAGE_KEY_PLAYERS,
       LOCAL_STORAGE_KEY_COURTS,
@@ -5358,39 +7542,308 @@ export default function App() {
     soundEffects.playWhistle();
   };
 
+  // Compute live today snapshot & profile summary counts (consistent across all views, menus, and WorkoutCalendarModal)
+  const profileNow = new Date();
+  const profileTodayKey = formatDateKey(profileNow);
+  const profileCutoffKey = getOneMonthCutoffDateKey(profileNow);
+  const rawTodayWorkoutRecord: DailyWorkoutRecord =
+    viewingWorkoutDate !== null
+      ? loadTodayLiveStash() ||
+        workoutRecords[profileTodayKey] || {
+          date: profileTodayKey,
+          updatedAt: Date.now(),
+          meetupName,
+          players: [],
+          courts: [],
+          activeMatches: [],
+          queuedMatches: [],
+          roundHistory: [],
+          archivedPlayers: {},
+          options,
+        }
+      : {
+          date: profileTodayKey,
+          updatedAt: Date.now(),
+          meetupName,
+          players,
+          courts,
+          activeMatches,
+          queuedMatches,
+          roundHistory,
+          archivedPlayers,
+          options,
+        };
+  const sanitizedTodayWorkoutSnapshot = sanitizeWorkoutSnapshotForStorage(rawTodayWorkoutRecord);
+  const todayLiveWorkoutRecord: DailyWorkoutRecord = {
+    ...sanitizedTodayWorkoutSnapshot,
+    date: rawTodayWorkoutRecord.date || profileTodayKey,
+    updatedAt: rawTodayWorkoutRecord.updatedAt || Date.now(),
+  };
+  const todayLivePlayersCount = Array.isArray(todayLiveWorkoutRecord.players)
+    ? todayLiveWorkoutRecord.players.length
+    : 0;
+  const mergedProfileWorkoutRecords: Record<string, DailyWorkoutRecord> = { ...workoutRecords };
+  if (isWorkoutSnapshotNonEmpty(todayLiveWorkoutRecord)) {
+    mergedProfileWorkoutRecords[profileTodayKey] = todayLiveWorkoutRecord;
+  } else {
+    delete mergedProfileWorkoutRecords[profileTodayKey];
+  }
+  const workoutRecordDaysCount = Object.entries(mergedProfileWorkoutRecords).filter(
+    ([dateKey, rec]) =>
+      dateKey >= profileCutoffKey &&
+      dateKey <= profileTodayKey &&
+      isWorkoutSnapshotNonEmpty(rec)
+  ).length;
+
+  const handleNavigateTab = useCallback(
+    (nextTab: ActiveTab) => {
+      setShowExitConfirmModal(false);
+      setActiveTab((prevTab) => {
+        if (prevTab === nextTab) return prevTab;
+        if (nextTab === 'courts') {
+          tabHistoryRef.current = [];
+        } else {
+          const filtered = tabHistoryRef.current.filter((t) => t !== nextTab);
+          if (filtered[filtered.length - 1] !== prevTab) {
+            filtered.push(prevTab);
+          }
+          tabHistoryRef.current = filtered;
+        }
+        return nextTab;
+      });
+    },
+    []
+  );
+
+  const navigationStateRef = useRef({
+    activeTab,
+    showExitConfirmModal,
+    appAlertMessage,
+    isFourAmModalOpen,
+    showWorkoutCalendarModal,
+    assignQueueModalCourt,
+    showCreateCourtConfirmModal,
+    showResetModal,
+    showQrModal,
+    showAdminDbModal,
+    showLoginModal,
+    showGenerateModal,
+    selectedSwap,
+    selectedBenchPlayerIdsCount: selectedBenchPlayerIds.length,
+    gameListSwapSelection,
+    conflictCourtsCount: Object.keys(conflictMatchTargetCourts).length,
+  });
+  navigationStateRef.current = {
+    activeTab,
+    showExitConfirmModal,
+    appAlertMessage,
+    isFourAmModalOpen,
+    showWorkoutCalendarModal,
+    assignQueueModalCourt,
+    showCreateCourtConfirmModal,
+    showResetModal,
+    showQrModal,
+    showAdminDbModal,
+    showLoginModal,
+    showGenerateModal,
+    selectedSwap,
+    selectedBenchPlayerIdsCount: selectedBenchPlayerIds.length,
+    gameListSwapSelection,
+    conflictCourtsCount: Object.keys(conflictMatchTargetCourts).length,
+  };
+
+  useEffect(() => {
+    const navigation = {
+      canGoBack: (): boolean => {
+        const s = navigationStateRef.current;
+        if (
+          s.appAlertMessage !== null ||
+          s.isFourAmModalOpen ||
+          s.showWorkoutCalendarModal ||
+          s.assignQueueModalCourt !== null ||
+          s.showCreateCourtConfirmModal ||
+          s.showResetModal ||
+          s.showQrModal ||
+          s.showAdminDbModal ||
+          s.showLoginModal ||
+          s.showGenerateModal ||
+          s.selectedSwap !== null ||
+          s.selectedBenchPlayerIdsCount > 0 ||
+          s.gameListSwapSelection !== null ||
+          s.conflictCourtsCount > 0
+        ) {
+          return true;
+        }
+        return s.activeTab !== 'courts' || tabHistoryRef.current.length > 0;
+      },
+      goBack: (): void => {
+        const s = navigationStateRef.current;
+        if (s.appAlertMessage !== null) {
+          setAppAlertMessage(null);
+          return;
+        }
+        if (s.isFourAmModalOpen) {
+          setIsFourAmModalOpen(false);
+          return;
+        }
+        if (s.showWorkoutCalendarModal) {
+          setShowWorkoutCalendarModal(false);
+          return;
+        }
+        if (s.assignQueueModalCourt !== null) {
+          setAssignQueueModalCourt(null);
+          return;
+        }
+        if (s.showCreateCourtConfirmModal) {
+          setShowCreateCourtConfirmModal(false);
+          setSelectedBenchPlayerIds([]);
+          setSelectedSwap(null);
+          return;
+        }
+        if (s.showResetModal) {
+          setShowResetModal(false);
+          return;
+        }
+        if (s.showQrModal) {
+          setShowQrModal(false);
+          return;
+        }
+        if (s.showAdminDbModal) {
+          setShowAdminDbModal(false);
+          return;
+        }
+        if (s.showLoginModal) {
+          setShowLoginModal(false);
+          return;
+        }
+        if (s.showGenerateModal) {
+          setShowGenerateModal(false);
+          return;
+        }
+        if (s.selectedSwap !== null) {
+          setSelectedSwap(null);
+          return;
+        }
+        if (s.selectedBenchPlayerIdsCount > 0) {
+          setSelectedBenchPlayerIds([]);
+          return;
+        }
+        if (s.gameListSwapSelection !== null) {
+          setGameListSwapSelection(null);
+          return;
+        }
+        if (s.conflictCourtsCount > 0) {
+          setConflictMatchTargetCourts({});
+          return;
+        }
+        if (tabHistoryRef.current.length > 0) {
+          const prevTab = tabHistoryRef.current.pop() || 'courts';
+          if (prevTab === 'courts') {
+            tabHistoryRef.current = [];
+          }
+          setActiveTab(prevTab);
+          return;
+        }
+        if (s.activeTab !== 'courts') {
+          setActiveTab('courts');
+        }
+      },
+    };
+
+    const onAndroidBackPress = (): boolean => {
+      if (navigationStateRef.current.showExitConfirmModal) {
+        setShowExitConfirmModal(false);
+        return true;
+      }
+      if (navigation.canGoBack() === false) {
+        setShowExitConfirmModal(true);
+      } else {
+        navigation.goBack();
+      }
+      return true; // prevent default behavior (exit app)
+    };
+
+    const backHandler = BackHandler.addEventListener(
+      'hardwareBackPress',
+      onAndroidBackPress
+    );
+
+    return () => backHandler.remove();
+  }, []);
+
+  // Top-of-LIFO back interception whenever the in-app alert or exit confirmation modal is visible
+  useBackHandler(() => {
+    setAppAlertMessage(null);
+    return true;
+  }, appAlertMessage !== null);
+
+  useBackHandler(() => {
+    setShowExitConfirmModal(false);
+    return true;
+  }, showExitConfirmModal);
+
+  useEffect(() => {
+    if (!showExitConfirmModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowExitConfirmModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showExitConfirmModal]);
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
       {/* Top Header */}
       <Header
         activeTab={activeTab}
-        onTabChange={(tab) => {
-          setActiveTab(tab);
-        }}
+        onTabChange={handleNavigateTab}
         onOpenGenerateModal={() => {
           setShowGenerateModal(true);
         }}
         onOpenResetModal={() => setShowResetModal(true)}
-        onOpenWorkoutCalendar={() => setShowWorkoutCalendarModal(true)}
-        viewingWorkoutDate={viewingWorkoutDate}
+        onOpenWorkoutCalendar={() => {
+          if (isRegularLoggedIn) {
+            setShowWorkoutCalendarModal(true);
+          } else {
+            setShowLoginModal(true);
+          }
+        }}
+        onOpenQrModal={() => {
+          if (isRegularLoggedIn) {
+            setShowQrModal(true);
+          } else {
+            setShowLoginModal(true);
+          }
+        }}
+        onOpenLoginModal={() => setShowLoginModal(true)}
+        isLoginOpen={showLoginModal || showAdminDbModal}
+        authUser={authUser}
+        viewingWorkoutDate={isRegularLoggedIn ? viewingWorkoutDate : null}
         activeMatchCount={activeMatches.length}
         queuedMatchCount={queuedMatches.length}
         totalPlayersCount={players.length}
-        options={options}
+        options={enrichedOptions}
       />
 
+      {/* Real-time Same-Account Multi-Device Court Voice Announcement Receiver */}
+      <AccountVoiceAnnouncementSync userId={authUser?.id ?? null} />
+
       {/* Main Viewport Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-3.5 sm:py-6 pb-24 xl:pb-10">
-        {viewingWorkoutDate && (
+      <main className="flex-1 max-w-7xl w-full mx-auto pl-[calc(0.75rem+var(--app-safe-left))] pr-[calc(0.75rem+var(--app-safe-right))] sm:pl-[calc(1.5rem+var(--app-safe-left))] sm:pr-[calc(1.5rem+var(--app-safe-right))] lg:pl-[calc(2rem+var(--app-safe-left))] lg:pr-[calc(2rem+var(--app-safe-right))] py-3 sm:py-5 pb-[calc(5rem+var(--app-safe-bottom))]">
+        {isRegularLoggedIn && viewingWorkoutDate && (
           <div className="mb-4 px-3.5 py-2.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 shadow-lg shadow-emerald-950/30">
             <div className="flex items-center gap-2 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 shrink-0">
+              <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-700 dark:text-emerald-300 shrink-0">
                 <Calendar className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <span className="text-xs sm:text-sm font-black text-emerald-300">
+                <span className="text-xs sm:text-sm font-black text-emerald-700 dark:text-emerald-300">
                   {formatKoreanDateLabel(viewingWorkoutDate)} 운동 기록 열람·수정 중
                 </span>
-                <p className="text-[11px] text-slate-300 truncate">
+                <p className="text-[11px] text-slate-700 dark:text-slate-300 truncate">
                   코트현황 · 게임목록 · 참가자명단 · 대진기록에 해당 날짜의 기록이 켜져 있습니다.
                 </p>
               </div>
@@ -5399,7 +7852,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowWorkoutCalendarModal(true)}
-                className="px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-bold transition-all cursor-pointer active:scale-95"
+                className="px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-xs font-bold transition-all cursor-pointer active:scale-95"
               >
                 캘린더 열기
               </button>
@@ -5425,12 +7878,10 @@ export default function App() {
             restingPlayers={restingPlayers}
             playersMap={playersMap}
             allPlayers={attendedPlayers}
-            options={getEnrichedOptions(options)}
+            options={enrichedOptions}
             meetupName={meetupName}
             onUpdateMeetupName={setMeetupName}
-            onOpenGenerateModal={() => {
-              setShowGenerateModal(true);
-            }}
+            onOpenGenerateModal={handleOpenGenerateModal}
             onPreGenerateOneMatch={handlePreGenerateOneMatch}
             onPreGenerateFourMatches={handlePreGenerateFourMatches}
             onPreGenerateNMatches={handlePreGenerateNMatches}
@@ -5456,10 +7907,13 @@ export default function App() {
             onAssignQueueToCourt={(matchId, courtNum) => handleSendToCourt(matchId, courtNum, true)}
             onClearCourtMatch={handleClearCourtMatch}
             onRevertPreviousMatch={handleRevertPreviousMatch}
-            onOpenAssignQueueModal={(courtNum) => setAssignQueueModalCourt(courtNum)}
+            onOpenAssignQueueModal={handleOpenAssignQueueModal}
             allCompletedMatches={allCompletedMatches}
             onSetPlayerSpecialStatus={handleSetPlayerSpecialStatus}
             conflictPlayerIds={conflictPlayerIds}
+            frozenWaitingNow={frozenWaitingNow}
+            isLoggedIn={isRegularLoggedIn}
+            onRequireLoginAlert={handleShowLoginRequiredAlert}
           />
         )}
 
@@ -5472,8 +7926,8 @@ export default function App() {
             playersMap={playersMap}
             courts={courts}
             activeCourtCount={courts.length || options.courtCount}
-            options={getEnrichedOptions(options)}
-            onOpenGenerateModal={() => setShowGenerateModal(true)}
+            options={enrichedOptions}
+            onOpenGenerateModal={handleOpenGenerateModal}
             onPreGenerateQuick={handlePreGenerateQuick}
             onGenerateByArrivalOrder={handleGenerateByArrivalOrder}
             onGenerateSpecificQueueMatch={handleGenerateSpecificQueueMatch}
@@ -5486,14 +7940,33 @@ export default function App() {
                   next,
                   players,
                   activeMatches,
-                  getEnrichedOptions(options)
+                  enrichedOptions
                 )
               )
             }
-            onGoToCourtsTab={() => setActiveTab('courts')}
+            onGoToCourtsTab={() => handleNavigateTab('courts')}
             onClearAllQueue={() => {
-              setQueuedMatches([]);
-              setConflictMatchTargetCourts({});
+              setQueuedMatches((prev) => {
+                const remainingSpecial = prev.filter((m) => Boolean(m.isSpecialMatch));
+                return orderQueuedMatchesWithSpecial(
+                  remainingSpecial,
+                  players,
+                  activeMatches,
+                  enrichedOptions
+                );
+              });
+              setConflictMatchTargetCourts((prev) => {
+                const specialIds = new Set(
+                  queuedMatches.filter((m) => Boolean(m.isSpecialMatch)).map((m) => m.id)
+                );
+                const next: Record<string, number> = {};
+                Object.entries(prev).forEach(([matchId, courtNum]) => {
+                  if (specialIds.has(matchId)) {
+                    next[matchId] = courtNum;
+                  }
+                });
+                return next;
+              });
               setGameListSwapSelection(null);
             }}
             onSwapPlayersBetweenMatches={handleSwapActiveAndQueued}
@@ -5514,6 +7987,9 @@ export default function App() {
             onSwapActivePlayers={handleSwapActivePlayers}
             swapSelection={gameListSwapSelection}
             onSwapSelectionChange={setGameListSwapSelection}
+            frozenWaitingNow={frozenWaitingNow}
+            isLoggedIn={isRegularLoggedIn}
+            onRequireLoginAlert={handleShowLoginRequiredAlert}
           />
         )}
 
@@ -5526,11 +8002,15 @@ export default function App() {
             queuedMatches={queuedMatches}
             archivedPlayers={archivedPlayers}
             onArchivePlayer={handleArchivePlayer}
+            onDeletePlayerCleanup={handleDeletePlayerCleanup}
             onSetPlayerSpecialStatus={handleSetPlayerSpecialStatus}
             masterMembers={masterMembers}
             onUpdateMasterMembers={handleUpdateMasterMembers}
             onSyncMemberEdit={handleSyncMemberEdit}
             onGenerateTestPlayers={handleGenerateTestPlayers}
+            isLoggedIn={isRegularLoggedIn}
+            isCloudSessionHydrating={isCloudSessionHydrating}
+            onRequireLoginAlert={handleShowLoginRequiredAlert}
           />
         )}
 
@@ -5550,7 +8030,7 @@ export default function App() {
       <GenerateModal
         isOpen={showGenerateModal}
         onClose={() => setShowGenerateModal(false)}
-        options={options}
+        options={enrichedOptions}
         onOptionsChange={handleSaveOptions}
         activePlayersCount={activePlayersCount}
         onGenerateTestPlayers={handleGenerateTestPlayers}
@@ -5559,7 +8039,51 @@ export default function App() {
         onUpdateMasterMembers={handleUpdateMasterMembers}
         currentPlayers={players}
         onUpdatePlayers={setPlayers}
+        isLoggedIn={isRegularLoggedIn}
+        authUser={authUser}
+        onForceSync={handleForceCloudSync}
+        onDataRestored={() => setResetEpoch((prev) => prev + 1)}
+        onRequireLoginAlert={handleShowLoginRequiredAlert}
       />
+
+      {/* Login Screen Modal */}
+      <LoginModal
+        isOpen={showLoginModal}
+        onClose={() => setShowLoginModal(false)}
+        authUser={authUser}
+        onAuthChange={handleAuthChange}
+        onLogout={handleLogout}
+        onOpenAdminDb={() => {
+          setShowLoginModal(false);
+          setShowAdminDbModal(true);
+        }}
+        onPendingApprovalNotice={handlePendingApprovalNotice}
+        onRegistrationComplete={handleRegistrationComplete}
+        initialShowNotRegisteredDialog={pendingNotRegisteredGooglePrompt}
+        onConsumeInitialNotRegisteredDialog={() => setPendingNotRegisteredGooglePrompt(false)}
+        totalMasterMembersCount={masterMembers.length}
+        workoutRecordDaysCount={workoutRecordDaysCount}
+        todayPlayersCount={todayLivePlayersCount}
+      />
+
+      {/* Admin Member DB Management Screen (Verified Admin Google Account Only) */}
+      {isFirebaseAdmin && (
+        <AdminDbModal
+          isOpen={showAdminDbModal}
+          onClose={() => setShowAdminDbModal(false)}
+          onLogout={handleLogout}
+        />
+      )}
+
+      {/* QR Live Read-Only Board Share Modal */}
+      {isRegularLoggedIn && (
+        <QrLiveShareModal
+          isOpen={showQrModal}
+          onClose={() => setShowQrModal(false)}
+          meetupName={meetupName}
+          onForceSync={handleForceCloudSync}
+        />
+      )}
 
       {/* App Data Reset Modal */}
       <ResetModal
@@ -5597,48 +8121,28 @@ export default function App() {
           activeMatches={activeMatches}
           playersMap={playersMap}
           allPlayers={attendedPlayers}
-          options={getEnrichedOptions(options)}
+          options={enrichedOptions}
           currentRound={currentRound}
-          onOpenGenerateModal={() => setShowGenerateModal(true)}
+          onOpenGenerateModal={handleOpenGenerateModal}
           onSelectMatch={handleAssignQueueMatchToCourt}
           onAutoGenerateForCourt={handleGenerateForCourt}
         />
       )}
 
-      {/* 운동 기록 캘린더 모달 (최근 1달간의 운동 기록 조회·열람 및 오늘 운동으로 이동) */}
-      <WorkoutCalendarModal
-        isOpen={showWorkoutCalendarModal}
-        onClose={() => setShowWorkoutCalendarModal(false)}
-        workoutRecords={workoutRecords}
-        todayLiveRecord={(() => {
-          const todayKey = formatDateKey(new Date());
-          const rawToday =
-            (viewingWorkoutDate !== null ? loadTodayLiveStash() : null) ||
-            workoutRecords[todayKey] || {
-              date: todayKey,
-              updatedAt: Date.now(),
-              meetupName,
-              players: [],
-              courts: [],
-              activeMatches: [],
-              queuedMatches: [],
-              roundHistory: [],
-              archivedPlayers: {},
-              options,
-            };
-          const sanitizedToday = sanitizeWorkoutSnapshotForStorage(rawToday);
-          return {
-            ...sanitizedToday,
-            date: rawToday.date || todayKey,
-            updatedAt: rawToday.updatedAt || Date.now(),
-          };
-        })()}
-        viewingWorkoutDate={viewingWorkoutDate}
-        onSelectDate={handleSelectWorkoutDate}
-        onReturnToToday={handleReturnToTodayWorkout}
-        snoozeUntil={fourAmState.snoozeUntil}
-        onTriggerFourAmPromptNow={handleTriggerFourAmPromptNow}
-      />
+      {/* 운동 기록 캘린더 모달 (로그인 상태에서만 표시 - 최근 1달간의 운동 기록 조회·열람 및 오늘 운동으로 이동) */}
+      {isRegularLoggedIn && (
+        <WorkoutCalendarModal
+          isOpen={showWorkoutCalendarModal}
+          onClose={() => setShowWorkoutCalendarModal(false)}
+          workoutRecords={workoutRecords}
+          todayLiveRecord={todayLiveWorkoutRecord}
+          viewingWorkoutDate={viewingWorkoutDate}
+          onSelectDate={handleSelectWorkoutDate}
+          onReturnToToday={handleReturnToTodayWorkout}
+          snoozeUntil={fourAmState.snoozeUntil}
+          onTriggerFourAmPromptNow={handleTriggerFourAmPromptNow}
+        />
+      )}
 
       {/* AM 04:00 전체 완전 초기화 알림 모달 (3분 카운트다운 / 확인 시 전날 저장 후 초기화 / 취소 시 30분 뒤 재알림) */}
       <FourAmResetModal
@@ -5656,17 +8160,17 @@ export default function App() {
       {appAlertMessage && (
         <div
           data-court-modal="true"
-          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
           onClick={() => setAppAlertMessage(null)}
         >
           <div
-            className="bg-slate-900 border border-slate-700 rounded-2xl p-5 w-fit max-w-sm shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-150"
+            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl p-5 w-fit max-w-sm shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto text-amber-400">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto text-amber-600 dark:text-amber-400">
               <AlertTriangle className="w-5 h-5" />
             </div>
-            <p className="text-xs sm:text-sm font-semibold text-slate-200 leading-relaxed whitespace-pre-line">
+            <p className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-200 leading-relaxed whitespace-pre-line">
               {appAlertMessage}
             </p>
             <div className="flex items-center justify-center pt-1">
@@ -5682,8 +8186,57 @@ export default function App() {
         </div>
       )}
 
+      {/* App Exit Confirmation Modal (when navigation.canGoBack() === false on hardwareBackPress) */}
+      {showExitConfirmModal && (
+        <div
+          data-court-modal="true"
+          data-exit-confirm-modal="true"
+          role="dialog"
+          aria-modal="true"
+          aria-label="앱 종료 확인"
+          className="fixed inset-0 z-[160] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
+          onClick={() => setShowExitConfirmModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl p-5 w-full max-w-xs shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                MintonMatchMaker
+              </h3>
+              <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 leading-relaxed">
+                앱을 종료하시겠습니까?
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowExitConfirmModal(false)}
+                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer active:scale-95"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                data-exit-confirm-button="true"
+                onClick={() => {
+                  setShowExitConfirmModal(false);
+                  BackHandler.exitApp();
+                }}
+                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20 transition-all cursor-pointer active:scale-95"
+              >
+                확인
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <OfflineIndicator />
+
       {/* Quiet Footer (Hidden on mobile where bottom nav bar is active) */}
-      <footer className="hidden md:block border-t border-slate-900 bg-slate-950/80 py-4 text-center text-xs text-slate-500">
+      <footer className="hidden md:block border-t border-slate-900 bg-slate-100/80 dark:bg-slate-950/80 py-4 text-center text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <img
@@ -5691,7 +8244,7 @@ export default function App() {
               alt="MintonMatchMaker"
               className="h-5 w-auto object-contain opacity-80"
             />
-            <span>민턴매치메이커 (MintonMatchMaker) · 배드민턴 클럽 자동 복식 매치메이커</span>
+            <span>MintonMatchMaker (민턴매치메이커) · 배드민턴 클럽 자동 복식 매치메이커</span>
           </div>
           <div className="text-[11px] text-slate-600">
             실시간 코트 꼬깔(턴) 회전 · 빨간 꼬깔(우리클럽) & 회색 꼬깔(타클럽) · 자동 대기팀 투입

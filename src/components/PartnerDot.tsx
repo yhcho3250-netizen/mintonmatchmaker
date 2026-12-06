@@ -12,7 +12,7 @@ interface PartnerDotProps {
   className?: string;
 }
 
-export const PartnerDot: React.FC<PartnerDotProps> = ({
+export const PartnerDot: React.FC<PartnerDotProps> = React.memo(({
   player,
   playerId,
   allPlayers,
@@ -47,7 +47,7 @@ export const PartnerDot: React.FC<PartnerDotProps> = ({
         className={`${iconSize} shrink-0 animate-partner-twinkle`}
         style={{
           color: info.color.glow,
-          filter: `drop-shadow(0 0 5px ${info.color.glow})`,
+          filter: `drop-shadow(0 0 4px ${info.color.glow})`,
         }}
       />
       {showPartnerName && (
@@ -59,4 +59,6 @@ export const PartnerDot: React.FC<PartnerDotProps> = ({
       )}
     </div>
   );
-};
+});
+
+PartnerDot.displayName = 'PartnerDot';

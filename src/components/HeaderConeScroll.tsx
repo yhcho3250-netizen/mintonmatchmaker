@@ -141,7 +141,7 @@ export const HeaderConeScroll: React.FC<HeaderConeScrollProps> = ({
             }}
             className={`p-0.5 rounded transition-transform shrink-0 ${
               isActive
-                ? 'ring-1 ring-emerald-400 bg-slate-900 scale-105'
+                ? 'ring-1 ring-emerald-400 bg-white dark:bg-slate-900 scale-105'
                 : 'opacity-50'
             }`}
             title={`${displayNum}번째: ${cone.color === 'red' ? '우리클럽' : '다른클럽'}${isActive ? ' (현재 차례)' : ''}`}

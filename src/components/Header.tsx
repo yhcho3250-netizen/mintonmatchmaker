@@ -1,16 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  SlidersHorizontal,
+  Menu,
   LayoutGrid,
   Layers,
-  Users,
+  User,
   History,
-  Maximize,
-  Minimize,
-  BookOpen,
 } from 'lucide-react';
 import { soundEffects } from '../utils/audio';
 import { MatchOptions } from '../types';
+import { AuthUser, syncAppInstallStatusToDb } from '../utils/authStorage';
+import { setSystemBarSurface, useAppTheme } from '../utils/themeStorage';
+import { useIsAndroidAppEnvironment } from '../utils/appRuntime';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import { useScrollHideHeader } from '../hooks/useScrollHideHeader';
+import { PWAInstallGuideModal } from './PWAInstallButton';
+import { SettingsBottomSheet } from './SettingsBottomSheet';
 import { UserGuideModal } from './UserGuideModal';
 
 export type ActiveTab = 'courts' | 'games' | 'players' | 'history';
@@ -21,6 +25,10 @@ interface HeaderProps {
   onOpenGenerateModal: () => void;
   onOpenResetModal?: () => void;
   onOpenWorkoutCalendar?: () => void;
+  onOpenQrModal?: () => void;
+  onOpenLoginModal?: () => void;
+  isLoginOpen?: boolean;
+  authUser?: AuthUser | null;
   viewingWorkoutDate?: string | null;
   activeMatchCount: number;
   queuedMatchCount: number;
@@ -33,35 +41,55 @@ export const Header: React.FC<HeaderProps> = ({
   onTabChange,
   onOpenGenerateModal,
   onOpenWorkoutCalendar,
+  onOpenQrModal,
+  onOpenLoginModal,
+  isLoginOpen,
+  authUser,
   viewingWorkoutDate,
   activeMatchCount,
   queuedMatchCount,
   totalPlayersCount,
   options,
 }) => {
+  const { themeMode, setThemeMode } = useAppTheme();
+  const isAndroidApp = useIsAndroidAppEnvironment();
+  const { isInstallable, isInstalled, runtimeType, installedAt, isIOS, isAndroid, install } =
+    usePWAInstall();
+  const [isSettingsSheetOpen, setIsSettingsSheetOpen] = useState<boolean>(false);
+  const [showInstallGuideModal, setShowInstallGuideModal] = useState<boolean>(false);
   const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
     return typeof document !== 'undefined' && Boolean(document.fullscreenElement);
   });
-  const [isTabletOrMobile, setIsTabletOrMobile] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    const isTouch =
-      window.matchMedia?.('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
-    return window.innerWidth < 1280 || (isTouch && window.innerWidth <= 1440);
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  const { revealHeader } = useScrollHideHeader({
+    headerRef,
+    resetKey: `${activeTab}:${viewingWorkoutDate ?? ''}`,
+    forceVisible:
+      isSettingsSheetOpen || showGuideModal || showInstallGuideModal || Boolean(isLoginOpen),
+    cssHeightVarName: '--app-header-visible-height',
+    onHiddenChange: (hidden) => {
+      if (!isLoginOpen) {
+        setSystemBarSurface(hidden ? 'header_hidden' : 'default');
+      }
+    },
   });
 
   useEffect(() => {
-    const updateViewportMode = () => {
-      const isTouch =
-        window.matchMedia?.('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
-      setIsTabletOrMobile(
-        window.innerWidth < 1280 || (isTouch && window.innerWidth <= 1440)
-      );
-    };
-    updateViewportMode();
-    window.addEventListener('resize', updateViewportMode);
-    return () => window.removeEventListener('resize', updateViewportMode);
-  }, []);
+    if (isInstalled && showInstallGuideModal) {
+      setShowInstallGuideModal(false);
+    }
+  }, [isInstalled, showInstallGuideModal]);
+
+  useEffect(() => {
+    if (!authUser?.id) return;
+    void syncAppInstallStatusToDb({
+      installed: isInstalled,
+      runtimeType,
+      installedAt,
+    });
+  }, [authUser?.id, isInstalled, runtimeType, installedAt]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -78,6 +106,7 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const handleToggleFullscreen = async () => {
+    if (isAndroidApp) return;
     soundEffects.playRacketHit();
     try {
       if (!document.fullscreenElement) {
@@ -116,307 +145,296 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
+  const handleInstallApp = async () => {
+    soundEffects.playRacketHit();
+    if (isInstallable) {
+      await install();
+      return;
+    }
+    setShowInstallGuideModal(true);
+  };
+
   const handleSelectTab = (tab: ActiveTab) => {
     soundEffects.playRacketHit();
+    revealHeader(true);
     onTabChange(tab);
   };
 
   return (
     <>
-      {/* Top Header */}
-      <header className="sticky top-0 z-40 bg-slate-900/90 backdrop-blur-md border-b border-slate-800">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
-          {/* Zone 1: Brand Logo & Guide Booklet Button */}
-          <div className="flex items-center gap-2 sm:gap-2.5 whitespace-nowrap shrink-0">
+      {/* Edge-to-Edge Status Bar Atmospheric Frosted Veil (appears smoothly when header hides on scroll) */}
+      <div className="app-status-bar-veil" aria-hidden="true" />
+
+      {/* Slim Translucent Top Header */}
+      <header
+        ref={headerRef}
+        className="sticky top-0 z-40 pt-safe px-safe will-change-transform app-glass-header border-b border-slate-200/75 dark:border-white/[0.08] transition-colors duration-200"
+      >
+        <div className="app-header-row max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-11 sm:h-12 flex items-center justify-between gap-2 sm:gap-4">
+          {/* Zone 1: Brand Logo */}
+          <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
             <button
               type="button"
               onClick={() => handleSelectTab('courts')}
-              className="group cursor-pointer py-0.5 flex items-center justify-center shrink-0 focus:outline-none"
-              title="민턴매치메이커 (MintonMatchMaker) - 메인 화면으로 이동"
-              aria-label="민턴매치메이커 메인 화면으로 이동"
+              className="group cursor-pointer min-h-[40px] flex items-center justify-center shrink-0 focus:outline-none"
+              title="MintonMatchMaker (민턴매치메이커) - 메인 화면으로 이동"
+              aria-label="MintonMatchMaker 메인 화면으로 이동"
             >
               <img
                 src="/assets/aistudio/logo_398f6a86.png"
                 alt="MintonMatchMaker"
-                className="h-8 sm:h-9 md:h-10 w-auto object-contain transition-transform group-hover:scale-105"
+                className="h-[26px] sm:h-7 w-auto object-contain transition-transform group-hover:scale-105 select-none"
               />
             </button>
+          </div>
 
-            {/* 책자 모양 사용법 설명 버튼 (팜플렛 가이드 모달 실행) */}
+          {/* Zone 2: Hamburger Settings Button */}
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => {
                 soundEffects.playRacketHit();
-                setShowGuideModal(true);
+                setIsSettingsSheetOpen(true);
               }}
-              title="민턴매치메이커 사용법 가이드 (이용 팜플렛 열기)"
-              aria-label="민턴매치메이커 사용법 가이드 열기"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-700/80 hover:border-emerald-500/60 bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-emerald-400 transition-all cursor-pointer shadow-sm active:scale-95 text-xs font-semibold group/guide"
+              title="설정"
+              aria-label="설정"
+              aria-haspopup="dialog"
+              aria-expanded={isSettingsSheetOpen}
+              className="min-w-[44px] h-10 sm:h-11 -mr-1.5 flex items-center justify-center rounded-xl text-slate-900 dark:text-white hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.08] active:scale-95 transition-all cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
             >
-              <BookOpen className="w-4 h-4 text-emerald-400 group-hover/guide:scale-110 transition-transform shrink-0" />
-              <span className="hidden xs:inline text-[11px] sm:text-xs font-bold text-slate-200 group-hover/guide:text-white">
-                사용법
-              </span>
+              <Menu className="w-[22px] h-[22px]" strokeWidth={2.2} />
+              <span className="sr-only">설정</span>
             </button>
-
-            {/* 운동 기록 버튼 (캘린더 및 최근 1개월간 운동 기록 열람) */}
-            {onOpenWorkoutCalendar && (
-              <button
-                type="button"
-                onClick={() => {
-                  soundEffects.playRacketHit();
-                  onOpenWorkoutCalendar();
-                }}
-                title="운동 기록 캘린더 열기 (한 달간의 운동 기록 보기)"
-                aria-label="운동 기록 캘린더 열기"
-                className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border transition-all cursor-pointer shadow-sm active:scale-95 text-xs font-bold leading-tight ${
-                  viewingWorkoutDate
-                    ? 'bg-white hover:bg-slate-100 border-amber-400 text-slate-900 ring-2 ring-amber-400/60'
-                    : 'bg-white hover:bg-slate-100 border-white text-slate-900'
-                }`}
-              >
-                <span className="text-[11px] sm:text-xs font-extrabold text-slate-900 leading-tight">
-                  운동 기록
-                </span>
-                {viewingWorkoutDate && (
-                  <span className="hidden sm:inline-block px-1.5 py-0 rounded bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono leading-tight">
-                    {viewingWorkoutDate.slice(5).replace('-', '/')}
-                  </span>
-                )}
-              </button>
-            )}
-          </div>
-
-          {/* Zone 2: Navigation Links & Actions */}
-          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
-            {/* Desktop Navigation Links (데스크톱 대형 화면 전용, 모바일 및 태블릿에서는 하단 네비게이션 사용) */}
-            {!isTabletOrMobile && (
-              <nav className="hidden xl:flex items-center gap-2 lg:gap-3 text-xs sm:text-sm font-medium">
-                <button
-                  data-keep-conflict-nav="true"
-                  onClick={() => handleSelectTab('courts')}
-                  className={`px-2.5 lg:px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === 'courts'
-                      ? 'bg-emerald-500/15 text-emerald-400 font-semibold border border-emerald-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-                  <span>코트 현황</span>
-                  {activeMatchCount > 0 && (
-                    <span className="ml-0.5 text-[10px] tabular-nums font-mono px-1.5 py-0.2 bg-emerald-500/20 text-emerald-300 rounded">
-                      {activeMatchCount}코트
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  data-keep-conflict-nav="true"
-                  onClick={() => handleSelectTab('games')}
-                  className={`px-2.5 lg:px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === 'games'
-                      ? 'bg-emerald-500/15 text-emerald-400 font-semibold border border-emerald-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Layers className="w-3.5 h-3.5 shrink-0" />
-                  <span>게임 목록</span>
-                  {queuedMatchCount > 0 && (
-                    <span className="ml-0.5 text-[10px] tabular-nums font-mono px-1.5 py-0.2 bg-amber-500/20 text-amber-300 rounded border border-amber-500/30">
-                      대기 {queuedMatchCount}
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  onClick={() => handleSelectTab('players')}
-                  className={`px-2.5 lg:px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === 'players'
-                      ? 'bg-emerald-500/15 text-emerald-400 font-semibold border border-emerald-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Users className="w-3.5 h-3.5 shrink-0" />
-                  <span>참가자 명단</span>
-                  <span className="ml-0.5 text-[10px] tabular-nums font-mono px-1.5 py-0.2 bg-slate-800 text-slate-300 rounded">
-                    {totalPlayersCount}
-                  </span>
-                </button>
-
-                <button
-                  onClick={() => handleSelectTab('history')}
-                  className={`px-2.5 lg:px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === 'history'
-                      ? 'bg-emerald-500/15 text-emerald-400 font-semibold border border-emerald-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <History className="w-3.5 h-3.5 shrink-0" />
-                  <span>대진 기록</span>
-                </button>
-              </nav>
-            )}
-
-            {/* Utility & Option Actions */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleToggleFullscreen}
-                title={isFullscreen ? '풀스크린 해제 (전체화면 종료)' : '풀스크린 모드 (전체화면으로 크게 보기)'}
-                aria-label={isFullscreen ? '풀스크린 해제' : '풀스크린'}
-                aria-pressed={isFullscreen}
-                className={`px-2 sm:px-2.5 py-1.5 sm:py-2 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1 cursor-pointer shrink-0 min-h-[36px] sm:min-h-[40px] active:scale-95 ${
-                  isFullscreen
-                    ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-400/60 shadow-sm shadow-amber-500/20 animate-pulse'
-                    : 'bg-slate-900/90 hover:bg-slate-800 text-emerald-400 hover:text-emerald-300 border-slate-700/80 hover:border-emerald-500/50'
-                }`}
-              >
-                {isFullscreen ? (
-                  <Minimize className="w-4 h-4 text-amber-400 shrink-0" />
-                ) : (
-                  <Maximize className="w-4 h-4 text-emerald-400 shrink-0" />
-                )}
-              </button>
-
-              <button
-                onClick={() => {
-                  soundEffects.playRacketHit();
-                  onOpenGenerateModal();
-                }}
-                title={`매칭 옵션 설정 (현재: ${
-                  options?.mode === 'random'
-                    ? '완전 랜덤'
-                    : options?.mode === 'doubles_only'
-                    ? '복식 우선'
-                    : options?.mode === 'mixed_preference'
-                    ? '혼복 우선'
-                    : '실력 밸런스'
-                })`}
-                className="px-2 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 active:scale-98 rounded-lg shadow-sm shadow-emerald-500/20 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer min-h-[36px] sm:min-h-[40px]"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-                <span>옵션 설정</span>
-                <span className="hidden xs:inline-block text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/25 text-emerald-950 font-black border border-emerald-900/20">
-                  {options?.mode === 'random'
-                    ? '완전랜덤'
-                    : options?.mode === 'doubles_only'
-                    ? '복식우선'
-                    : options?.mode === 'mixed_preference'
-                    ? '혼복우선'
-                    : '실력밸런스'}
-                </span>
-              </button>
-            </div>
           </div>
         </div>
       </header>
 
-      {/* Mobile & Tablet Fixed Bottom Navigation Bar (모바일 및 태블릿 하단 고정 메뉴: 코트현황 / 게임목록 / 참가자명단 / 대진기록) */}
-      <nav
-        className={`${
-          isTabletOrMobile ? 'grid' : 'xl:hidden grid'
-        } fixed bottom-0 left-0 right-0 z-40 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 grid-cols-4 items-center h-16 sm:h-[68px] pb-safe px-1 sm:px-4 shadow-2xl shadow-black/60`}
-      >
-        <button
-          type="button"
-          data-keep-conflict-nav="true"
-          onClick={() => handleSelectTab('courts')}
-          className={`relative flex flex-col items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
-            activeTab === 'courts'
-              ? 'text-emerald-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          {activeTab === 'courts' && (
-            <span className="absolute top-0 left-1/2 -translate-x-1/2 w-10 sm:w-14 h-0.5 bg-emerald-400 rounded-b-full" />
-          )}
-          <div className="relative">
-            <LayoutGrid className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
-            {activeMatchCount > 0 && (
-              <span className="absolute -top-1 -right-2.5 min-w-[15px] h-3.5 px-1 bg-emerald-500 text-slate-950 text-[9px] font-black rounded-full flex items-center justify-center">
-                {activeMatchCount}
-              </span>
-            )}
-          </div>
-          <span className="text-[11px] sm:text-xs mt-1 tracking-tight whitespace-nowrap">
-            코트 현황
-          </span>
-        </button>
+      {/* Bottom Settings Sheet */}
+      <SettingsBottomSheet
+        isOpen={isSettingsSheetOpen}
+        onClose={() => setIsSettingsSheetOpen(false)}
+        onOpenGenerateModal={onOpenGenerateModal}
+        onOpenWorkoutCalendar={onOpenWorkoutCalendar}
+        onOpenQrModal={onOpenQrModal}
+        showFullscreenButton={!isAndroidApp}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={handleToggleFullscreen}
+        themeMode={themeMode}
+        onChangeThemeMode={setThemeMode}
+        onOpenGuideModal={() => setShowGuideModal(true)}
+        showInstallApp={!isInstalled}
+        isInstallable={isInstallable}
+        onInstallApp={handleInstallApp}
+        viewingWorkoutDate={viewingWorkoutDate}
+        options={options}
+      />
 
-        <button
-          type="button"
-          data-keep-conflict-nav="true"
-          onClick={() => handleSelectTab('games')}
-          className={`relative flex flex-col items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
-            activeTab === 'games'
-              ? 'text-emerald-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          {activeTab === 'games' && (
-            <span className="absolute top-0 left-1/2 -translate-x-1/2 w-10 sm:w-14 h-0.5 bg-emerald-400 rounded-b-full" />
-          )}
-          <div className="relative">
-            <Layers className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
-            {queuedMatchCount > 0 && (
-              <span className="absolute -top-1 -right-2.5 min-w-[15px] h-3.5 px-1 bg-amber-400 text-slate-950 text-[9px] font-black rounded-full flex items-center justify-center">
-                {queuedMatchCount}
-              </span>
-            )}
-          </div>
-          <span className="text-[11px] sm:text-xs mt-1 tracking-tight whitespace-nowrap">
-            게임 목록
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => handleSelectTab('players')}
-          className={`relative flex flex-col items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
-            activeTab === 'players'
-              ? 'text-emerald-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          {activeTab === 'players' && (
-            <span className="absolute top-0 left-1/2 -translate-x-1/2 w-10 sm:w-14 h-0.5 bg-emerald-400 rounded-b-full" />
-          )}
-          <div className="relative">
-            <Users className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
-            <span className="absolute -top-1 -right-3 text-[9px] font-mono font-bold text-slate-300 bg-slate-800 px-1 rounded-full border border-slate-700">
-              {totalPlayersCount}
-            </span>
-          </div>
-          <span className="text-[11px] sm:text-xs mt-1 tracking-tight whitespace-nowrap">
-            참가자 명단
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => handleSelectTab('history')}
-          className={`relative flex flex-col items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
-            activeTab === 'history'
-              ? 'text-emerald-400 font-bold'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          {activeTab === 'history' && (
-            <span className="absolute top-0 left-1/2 -translate-x-1/2 w-10 sm:w-14 h-0.5 bg-emerald-400 rounded-b-full" />
-          )}
-          <History className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
-          <span className="text-[11px] sm:text-xs mt-1 tracking-tight whitespace-nowrap">
-            대진 기록
-          </span>
-        </button>
-      </nav>
-
-      {/* User Guide Pamphlet Modal (사용법 설명 팜플렛 모달) */}
+      {/* User Guide Modal (사용법 가이드) */}
       <UserGuideModal
         isOpen={showGuideModal}
         onClose={() => setShowGuideModal(false)}
       />
 
+      {/* PWA Install Guide Modal (iOS / Android / Desktop fallback) */}
+      <PWAInstallGuideModal
+        isOpen={showInstallGuideModal}
+        onClose={() => setShowInstallGuideModal(false)}
+        isIOS={isIOS}
+        isAndroid={isAndroid}
+      />
+
+      {/* Full-Width Translucent Frosted-Glass Bottom Navigation Bar (아이콘 전용, 하단 밀착) */}
+      <nav
+        aria-label="하단 메뉴"
+        className="fixed bottom-0 left-0 right-0 z-40 app-glass-bottom-bar pb-safe px-safe transition-colors duration-200"
+      >
+        <div className="app-bottom-bar-row max-w-7xl mx-auto grid grid-cols-5 items-center h-[52px] sm:h-[58px] px-1 sm:px-4">
+          <button
+            type="button"
+            data-keep-conflict-nav="true"
+            onClick={() => handleSelectTab('courts')}
+            aria-label="코트 현황"
+            aria-current={activeTab === 'courts' && !isLoginOpen ? 'page' : undefined}
+            title="코트 현황"
+            className={`relative flex items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+              activeTab === 'courts' && !isLoginOpen
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-300/85 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {activeTab === 'courts' && !isLoginOpen && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-9 sm:w-14 h-0.5 bg-emerald-500 dark:bg-emerald-400 rounded-b-full" />
+            )}
+            <span
+              className={`relative flex items-center justify-center rounded-2xl px-3 py-1.5 transition-all duration-200 ${
+                activeTab === 'courts' && !isLoginOpen
+                  ? 'bg-emerald-500/[0.14] dark:bg-emerald-400/[0.16]'
+                  : ''
+              }`}
+            >
+              <LayoutGrid
+                className="w-[22px] h-[22px] sm:w-6 sm:h-6"
+                strokeWidth={activeTab === 'courts' && !isLoginOpen ? 2.3 : 1.95}
+              />
+              {activeMatchCount > 0 && (
+                <span className="absolute top-0 right-0.5 min-w-[16px] h-4 px-1 bg-emerald-500 text-slate-950 text-[9.5px] font-black rounded-full flex items-center justify-center shadow-xs">
+                  {activeMatchCount}
+                </span>
+              )}
+            </span>
+            <span className="sr-only">코트 현황</span>
+          </button>
+
+          <button
+            type="button"
+            data-keep-conflict-nav="true"
+            onClick={() => handleSelectTab('games')}
+            aria-label="게임 목록"
+            aria-current={activeTab === 'games' && !isLoginOpen ? 'page' : undefined}
+            title="게임 목록"
+            className={`relative flex items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+              activeTab === 'games' && !isLoginOpen
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-300/85 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {activeTab === 'games' && !isLoginOpen && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-9 sm:w-14 h-0.5 bg-emerald-500 dark:bg-emerald-400 rounded-b-full" />
+            )}
+            <span
+              className={`relative flex items-center justify-center rounded-2xl px-3 py-1.5 transition-all duration-200 ${
+                activeTab === 'games' && !isLoginOpen
+                  ? 'bg-emerald-500/[0.14] dark:bg-emerald-400/[0.16]'
+                  : ''
+              }`}
+            >
+              <Layers
+                className="w-[22px] h-[22px] sm:w-6 sm:h-6"
+                strokeWidth={activeTab === 'games' && !isLoginOpen ? 2.3 : 1.95}
+              />
+              {queuedMatchCount > 0 && (
+                <span className="absolute top-0 right-0.5 min-w-[16px] h-4 px-1 bg-amber-400 text-slate-950 text-[9.5px] font-black rounded-full flex items-center justify-center shadow-xs">
+                  {queuedMatchCount}
+                </span>
+              )}
+            </span>
+            <span className="sr-only">게임 목록</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSelectTab('players')}
+            aria-label="참가자 명단"
+            aria-current={activeTab === 'players' && !isLoginOpen ? 'page' : undefined}
+            title="참가자 명단"
+            className={`relative flex items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+              activeTab === 'players' && !isLoginOpen
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-300/85 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {activeTab === 'players' && !isLoginOpen && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-9 sm:w-14 h-0.5 bg-emerald-500 dark:bg-emerald-400 rounded-b-full" />
+            )}
+            <span
+              className={`relative flex items-center justify-center rounded-2xl px-3 py-1.5 transition-all duration-200 ${
+                activeTab === 'players' && !isLoginOpen
+                  ? 'bg-emerald-500/[0.14] dark:bg-emerald-400/[0.16]'
+                  : ''
+              }`}
+            >
+              <User
+                className="w-[22px] h-[22px] sm:w-6 sm:h-6"
+                strokeWidth={activeTab === 'players' && !isLoginOpen ? 2.3 : 1.95}
+              />
+              <span className="absolute top-0 right-0 text-[9.5px] font-mono font-bold text-slate-800 dark:text-slate-100 bg-white/85 dark:bg-slate-800/90 px-1 rounded-full border border-slate-300/80 dark:border-slate-600/80 leading-[14px]">
+                {totalPlayersCount}
+              </span>
+            </span>
+            <span className="sr-only">참가자 명단</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSelectTab('history')}
+            aria-label="대진 기록"
+            aria-current={activeTab === 'history' && !isLoginOpen ? 'page' : undefined}
+            title="대진 기록"
+            className={`relative flex items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+              activeTab === 'history' && !isLoginOpen
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-300/85 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {activeTab === 'history' && !isLoginOpen && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-9 sm:w-14 h-0.5 bg-emerald-500 dark:bg-emerald-400 rounded-b-full" />
+            )}
+            <span
+              className={`relative flex items-center justify-center rounded-2xl px-3 py-1.5 transition-all duration-200 ${
+                activeTab === 'history' && !isLoginOpen
+                  ? 'bg-emerald-500/[0.14] dark:bg-emerald-400/[0.16]'
+                  : ''
+              }`}
+            >
+              <History
+                className="w-[22px] h-[22px] sm:w-6 sm:h-6"
+                strokeWidth={activeTab === 'history' && !isLoginOpen ? 2.3 : 1.95}
+              />
+            </span>
+            <span className="sr-only">대진 기록</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              soundEffects.playRacketHit();
+              onOpenLoginModal?.();
+            }}
+            aria-label={authUser ? `${authUser.nickname || authUser.displayName} 프로필` : '로그인'}
+            title={authUser ? `${authUser.nickname || authUser.displayName} 프로필` : '로그인'}
+            className={`relative flex items-center justify-center h-full min-h-[44px] transition-colors cursor-pointer ${
+              isLoginOpen
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-slate-600 dark:text-slate-300/85 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            {isLoginOpen && (
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-9 sm:w-14 h-0.5 bg-emerald-500 dark:bg-emerald-400 rounded-b-full" />
+            )}
+            {authUser ? (
+              <span
+                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden flex items-center justify-center transition-all ${
+                  isLoginOpen
+                    ? 'ring-2 ring-emerald-500 dark:ring-emerald-400 ring-offset-2 ring-offset-white/80 dark:ring-offset-slate-950/80'
+                    : 'ring-1 ring-slate-400/70 dark:ring-slate-400/60 hover:ring-slate-500 dark:hover:ring-slate-300'
+                }`}
+              >
+                {authUser.profileImage ? (
+                  <img
+                    src={authUser.profileImage}
+                    alt={authUser.nickname || authUser.displayName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="w-full h-full bg-gradient-to-br from-sky-500 to-indigo-600 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center select-none">
+                    {(authUser.nickname || authUser.displayName).slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span
+                className={`inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-slate-900/90 dark:bg-white/95 hover:bg-slate-900 dark:hover:bg-white active:scale-95 text-white dark:text-slate-950 text-xs sm:text-[13px] font-extrabold leading-none whitespace-nowrap shadow-xs border transition-all ${
+                  isLoginOpen
+                    ? 'border-emerald-500 dark:border-emerald-400 ring-2 ring-emerald-500/40 dark:ring-emerald-400/60'
+                    : 'border-slate-900/90 dark:border-white/90'
+                }`}
+              >
+                로그인
+              </span>
+            )}
+          </button>
+        </div>
+      </nav>
     </>
   );
 };

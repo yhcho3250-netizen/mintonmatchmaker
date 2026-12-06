@@ -1,8 +1,17 @@
-import React, { useState } from 'react';
-import { CourtMatch, MatchRound, Player, TIER_LABELS, extractCourtNumberLabel, formatCourtName } from '../types';
-import { Calendar, X, Sparkles, RotateCcw, AlertTriangle } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  CourtMatch,
+  MatchRound,
+  Player,
+  TIER_LABELS,
+  extractCourtNumberLabel,
+  formatCourtName,
+  formatPlayerDisplayName,
+} from '../types';
+import { History, X, Sparkles, RotateCcw, AlertTriangle } from 'lucide-react';
 import { soundEffects } from '../utils/audio';
 import { PartnerDot } from './PartnerDot';
+import { useBackHandler } from '../utils/backHandler';
 
 interface HistoryBoardProps {
   completedMatches?: CourtMatch[];
@@ -20,7 +29,7 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
   onResetHistory,
 }) => {
   // Consolidate matches from completedMatches prop and roundHistory fallback
-  const allMatches: CourtMatch[] = React.useMemo(() => {
+  const allMatches: CourtMatch[] = useMemo(() => {
     if (completedMatches && completedMatches.length > 0) {
       return completedMatches;
     }
@@ -32,6 +41,11 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
     );
   }, [completedMatches, roundHistory]);
 
+  const allKnownPlayersList = useMemo(
+    () => Array.from(playersMap.values()),
+    [playersMap]
+  );
+
   const getPlayer = (id: string, match?: CourtMatch): Player | undefined => {
     const fromMap = playersMap.get(id);
     if (fromMap) return fromMap;
@@ -42,6 +56,7 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
         name: snap.name,
         tier: snap.tier,
         gender: snap.gender,
+        coneNumber: snap.coneNumber,
         isActive: false,
         gamesPlayed: 0,
         wins: 0,
@@ -63,12 +78,65 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
   // In-app confirmation modal for match history reset (no window.confirm)
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [emptyNotice, setEmptyNotice] = useState(false);
+  const emptyNoticeTimerRef = useRef<number | null>(null);
+
+  useBackHandler(() => {
+    if (showResetConfirmModal) {
+      setShowResetConfirmModal(false);
+      return true;
+    }
+    if (highlightFilter !== null) {
+      setHighlightFilter(null);
+      return true;
+    }
+    return false;
+  }, showResetConfirmModal || highlightFilter !== null);
+
+  useEffect(() => {
+    return () => {
+      if (emptyNoticeTimerRef.current !== null) {
+        window.clearTimeout(emptyNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (allMatches.length === 0 && highlightFilter !== null) {
+      setHighlightFilter(null);
+    }
+  }, [allMatches.length, highlightFilter]);
+
+  const highlightedMatchCount = useMemo(() => {
+    if (!highlightFilter) return 0;
+    return allMatches.filter((m) => {
+      const ids = [
+        m.teamA.player1Id,
+        m.teamA.player2Id,
+        m.teamB.player1Id,
+        m.teamB.player2Id,
+      ];
+      return ids.some((id) => {
+        const p = getPlayer(id, m);
+        return (
+          p !== undefined &&
+          p.name === highlightFilter.name &&
+          p.tier === highlightFilter.tier
+        );
+      });
+    }).length;
+  }, [allMatches, highlightFilter, playersMap]);
 
   const handleResetButtonClick = () => {
     soundEffects.playRacketHit();
     if (allMatches.length === 0) {
       setEmptyNotice(true);
-      setTimeout(() => setEmptyNotice(false), 3000);
+      if (emptyNoticeTimerRef.current !== null) {
+        window.clearTimeout(emptyNoticeTimerRef.current);
+      }
+      emptyNoticeTimerRef.current = window.setTimeout(() => {
+        setEmptyNotice(false);
+        emptyNoticeTimerRef.current = null;
+      }, 3000);
       return;
     }
     setShowResetConfirmModal(true);
@@ -101,29 +169,29 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
       <button
         type="button"
         onClick={() => handlePlayerClick(player)}
-        title={`${player.name} (${tierMeta.short}) - 클릭 시 동일 이름 및 급수 선수 주황색 반짝임 강조`}
+        title={`${formatPlayerDisplayName(player)} (${tierMeta.short}) - 클릭 시 동일 이름 및 급수 선수 주황색 반짝임 강조`}
         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs shrink-0 transition-all cursor-pointer select-none active:scale-95 ${
           isHighlighted
-            ? 'bg-orange-500/30 border-orange-400 text-orange-200 ring-2 ring-orange-400 shadow-[0_0_12px_rgba(251,146,60,0.65)] animate-pulse'
-            : 'bg-slate-900 border-slate-800 text-slate-200 hover:border-slate-700 hover:bg-slate-800/80'
+            ? 'bg-orange-500/30 border-orange-400 text-orange-800 dark:text-orange-200 ring-2 ring-orange-400 shadow-[0_0_12px_rgba(251,146,60,0.65)] animate-pulse'
+            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-200/80 dark:hover:bg-slate-800/80'
         }`}
       >
         <span
           className={`font-bold whitespace-nowrap ${
             isHighlighted
-              ? 'text-orange-300 font-extrabold'
+              ? 'text-orange-700 dark:text-orange-300 font-extrabold'
               : player.gender === 'M'
-              ? 'text-blue-400'
-              : 'text-pink-400'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-pink-600 dark:text-pink-400'
           }`}
         >
-          {player.name}
+          {formatPlayerDisplayName(player)}
         </span>
-        <PartnerDot player={player} allPlayers={Array.from(playersMap.values())} size="xs" />
+        <PartnerDot player={player} allPlayers={allKnownPlayersList} size="xs" />
         <span
           className={`text-[10px] font-bold shrink-0 ${
             isHighlighted
-              ? 'text-orange-300 font-black'
+              ? 'text-orange-700 dark:text-orange-300 font-black'
               : tierMeta.color
           }`}
         >
@@ -136,8 +204,8 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
   const renderHeader = () => (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2.5 flex-wrap">
-        <h1 className="text-lg font-bold text-white flex items-center gap-2 shrink-0 whitespace-nowrap">
-          <Calendar className="w-5 h-5 text-emerald-400 shrink-0" />
+        <h1 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2 shrink-0 whitespace-nowrap">
+          <History className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>대진 기록</span>
         </h1>
         {onResetHistory && (
@@ -146,8 +214,8 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
             onClick={handleResetButtonClick}
             className={`px-2.5 py-1 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-all shadow-sm active:scale-95 cursor-pointer ${
               allMatches.length > 0
-                ? 'bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-400 border-slate-700 hover:border-rose-500/40'
-                : 'bg-slate-850 hover:bg-slate-800 text-slate-400 hover:text-slate-300 border-slate-750'
+                ? 'bg-slate-100 dark:bg-slate-800 hover:bg-rose-500/20 text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 border-slate-300 dark:border-slate-700 hover:border-rose-500/40'
+                : 'bg-slate-850 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-300 border-slate-750'
             }`}
             title="완료된 대진 기록 초기화"
           >
@@ -156,7 +224,7 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
           </button>
         )}
       </div>
-      <div className="text-xs font-mono font-normal text-slate-400">
+      <div className="text-xs font-mono font-normal text-slate-500 dark:text-slate-400">
         (완료된 경기 총 {allMatches.length}개)
       </div>
     </div>
@@ -168,15 +236,15 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
         {renderHeader()}
 
         {emptyNotice && (
-          <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center gap-2 text-xs text-amber-300 animate-fadeIn">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+          <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 animate-fadeIn">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>초기화할 완료된 대진 기록이 없습니다. (현재 0경기)</span>
           </div>
         )}
 
-        <div className="p-12 text-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/30 space-y-2">
-          <Calendar className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-          <div className="text-sm font-semibold text-slate-400">
+        <div className="p-12 text-center rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/30 dark:bg-slate-900/30 space-y-2">
+          <History className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+          <div className="text-sm font-semibold text-slate-500 dark:text-slate-400">
             완료된 경기 대진 기록이 없습니다
           </div>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
@@ -192,19 +260,19 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
       {renderHeader()}
 
       {emptyNotice && (
-        <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center gap-2 text-xs text-amber-300 animate-fadeIn">
-          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+        <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 animate-fadeIn">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>초기화할 완료된 대진 기록이 없습니다. (현재 0경기)</span>
         </div>
       )}
 
       {/* Active Highlight Banner */}
       {highlightFilter && (
-        <div className="p-2.5 sm:p-3 rounded-xl bg-orange-500/15 border border-orange-400/60 text-orange-200 text-xs flex items-center justify-between gap-2 animate-pulse shadow-md shadow-orange-500/15">
+        <div className="p-2.5 sm:p-3 rounded-xl bg-orange-500/15 border border-orange-400/60 text-orange-800 dark:text-orange-200 text-xs flex items-center justify-between gap-2 animate-pulse shadow-md shadow-orange-500/15">
           <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-orange-400 shrink-0" />
+            <Sparkles className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0" />
             <span>
-              선수 검색 강조 중: <strong className="text-white font-bold">{highlightFilter.name}</strong> ({TIER_LABELS[highlightFilter.tier as keyof typeof TIER_LABELS]?.short || highlightFilter.tier})과 동일한 이름 & 급수 선수를 주황색으로 반짝임 표시하고 있습니다.
+              선수 검색 강조 중: <strong className="text-slate-900 dark:text-white font-bold">{highlightFilter.name}</strong> ({TIER_LABELS[highlightFilter.tier as keyof typeof TIER_LABELS]?.short || highlightFilter.tier}) · <strong className="text-orange-700 dark:text-orange-300 font-mono">총 {highlightedMatchCount}경기</strong>
             </span>
           </div>
           <button
@@ -213,7 +281,7 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
               soundEffects.playRacketHit();
               setHighlightFilter(null);
             }}
-            className="px-2 py-1 rounded-lg bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 hover:text-white border border-orange-400/40 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+            className="px-2 py-1 rounded-lg bg-orange-500/20 hover:bg-orange-500/30 text-orange-700 dark:text-orange-300 hover:text-slate-900 dark:hover:text-white border border-orange-400/40 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
           >
             <X className="w-3 h-3" />
             <span>강조 해제</span>
@@ -238,24 +306,31 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
                 minute: '2-digit',
               })
             : '';
+          const hasScore =
+            (m.teamA.score || 0) > 0 || (m.teamB.score || 0) > 0;
 
           return (
             <div
               key={m.id || index}
-              className="p-3 sm:p-3.5 rounded-xl border border-slate-800 bg-slate-900/70 hover:border-slate-700 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              className="p-3 sm:p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 hover:border-slate-300 dark:hover:border-slate-700 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
             >
               {/* Left: Court info & Time */}
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
                 <div className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span className="font-bold text-white text-xs sm:text-sm">
+                <span className="font-bold text-slate-900 dark:text-white text-xs sm:text-sm">
                   {courtTitle}
                 </span>
                 {timeFormatted && (
-                  <span className="text-[11px] text-slate-400 font-mono">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                     {timeFormatted} 완료
                   </span>
                 )}
-                <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded-full border border-emerald-500/20 ml-1">
+                {hasScore && (
+                  <span className="text-[11px] font-mono font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-1.5 py-0.2 rounded border border-emerald-500/30">
+                    {m.teamA.score} : {m.teamB.score}
+                  </span>
+                )}
+                <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.2 rounded-full border border-emerald-500/20 ml-1">
                   완료
                 </span>
               </div>
@@ -279,24 +354,24 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
           onClick={() => setShowResetConfirmModal(false)}
         >
           <div
-            className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleUp"
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleUp"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-100/60 dark:bg-slate-950/60">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-600 dark:text-rose-400">
                   <RotateCcw className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">대진 기록 초기화</h3>
-                  <p className="text-[11px] text-slate-400">완료된 경기 기록을 모두 삭제합니다</p>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">대진 기록 초기화</h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">완료된 경기 기록을 모두 삭제합니다</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowResetConfirmModal(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -305,25 +380,25 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
             {/* Body */}
             <div className="p-5 space-y-3.5">
               <div className="p-3.5 bg-rose-500/10 border border-rose-500/30 rounded-xl space-y-1.5 text-xs">
-                <div className="flex items-center gap-2 font-bold text-rose-300">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                <div className="flex items-center gap-2 font-bold text-rose-700 dark:text-rose-300">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
                   <span>총 {allMatches.length}개의 완료 대진 기록이 삭제됩니다</span>
                 </div>
-                <p className="text-slate-300 leading-relaxed text-[11px]">
+                <p className="text-slate-700 dark:text-slate-300 leading-relaxed text-[11px]">
                   초기화 실행 시 선수들의 <strong>진행 경기 수</strong>와 <strong>승패 전적</strong>이 0으로 리셋되며, 코트 꼬깔 순서도 처음으로 돌아갑니다.
                 </p>
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 * 참가자 명단과 코트 설정은 안전하게 그대로 유지됩니다.
               </p>
             </div>
 
             {/* Footer */}
-            <div className="px-5 py-3.5 bg-slate-950 border-t border-slate-800 flex items-center justify-end gap-2.5">
+            <div className="px-5 py-3.5 bg-slate-100 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setShowResetConfirmModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 rounded-xl transition-colors cursor-pointer"
               >
                 취소
               </button>
@@ -331,6 +406,7 @@ export const HistoryBoard: React.FC<HistoryBoardProps> = ({
                 type="button"
                 onClick={() => {
                   setShowResetConfirmModal(false);
+                  setHighlightFilter(null);
                   if (onResetHistory) {
                     onResetHistory();
                   }

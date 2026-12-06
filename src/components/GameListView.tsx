@@ -9,13 +9,14 @@ import {
   isPlayerLastMatchCompleted,
   extractCourtNumberLabel,
   formatCourtName,
-  formatPlayerDisplayName,
   getNormalizedTurnQueue,
   advanceConeTurnQueue,
   formatConeTurnSequence,
   keepSpecialMatchesAtBottom,
+  formatMatchOptionLabels,
 } from '../types';
 import { soundEffects } from '../utils/audio';
+import { PlayerRadialStatusMenu } from './PlayerRadialStatusMenu';
 import {
   getPlayerWaitingMinutes,
   computeEffectiveAssignedMap,
@@ -24,6 +25,11 @@ import {
   isSpecialMatchTurnReady,
   orderQueuedMatchesWithSpecial,
 } from '../utils/matchmaker';
+import {
+  WaitingPauseInterval,
+  getWaitingPauseIntervals,
+  subscribeWaitingClock,
+} from '../utils/waitingClock';
 import {
   Sparkles,
   Play,
@@ -36,22 +42,24 @@ import {
   X,
   Coffee,
   GraduationCap,
+  Lock,
   Flag,
   Check,
+  User,
   Users,
-  GripVertical,
   DoorOpen,
   Search,
   AlertTriangle,
   Scale,
+  Award,
   Shuffle,
-  Users2,
   SlidersHorizontal,
   RotateCw,
 } from 'lucide-react';
 import { PartnerDot } from './PartnerDot';
 import { DragScrollContainer } from './DragScrollContainer';
 import { ConeIcon } from './ConeIcon';
+import { useBackHandler } from '../utils/backHandler';
 
 interface GameListViewProps {
   queuedMatches: CourtMatch[];
@@ -94,7 +102,7 @@ interface GameListViewProps {
     playerId2: string
   ) => void;
   onGenerateQueueWithSelected?: (selectedPlayerIds: string[]) => void;
-  onGenerateSpecialGameWithSelected?: (selectedPlayerIds: string[]) => void;
+  onGenerateSpecialGameWithSelected?: (selectedPlayerIds: string[]) => boolean | void;
   onSetPlayerSpecialStatus?: (playerId: string, status: 'resting' | 'lesson' | 'last_match' | 'exited' | null) => void;
   onAdvanceCourtCone?: (courtNumber: number) => ConeItem | null;
   conflictPlayerIds?: string[];
@@ -134,6 +142,9 @@ interface GameListViewProps {
       slot?: 1 | 2;
     } | null>
   >;
+  frozenWaitingNow?: number | null;
+  isLoggedIn?: boolean;
+  onRequireLoginAlert?: () => void;
 }
 
 export const GameListView: React.FC<GameListViewProps> = ({
@@ -171,16 +182,42 @@ export const GameListView: React.FC<GameListViewProps> = ({
   onSwapActivePlayers,
   swapSelection: externalSwapSelection,
   onSwapSelectionChange,
+  frozenWaitingNow = null,
+  isLoggedIn = false,
+  onRequireLoginAlert,
 }) => {
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  const [pauseIntervals, setPauseIntervals] = useState<WaitingPauseInterval[]>(() =>
+    getWaitingPauseIntervals()
+  );
   const [activeAssignCourtNumber, setActiveAssignCourtNumber] = useState<number | null>(null);
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    const syncClock = () => {
       setNow(Date.now());
-    }, 10000);
-    return () => clearInterval(timer);
+      setPauseIntervals(getWaitingPauseIntervals());
+    };
+    const timer = setInterval(syncClock, 10000);
+    const unsubscribe = subscribeWaitingClock(syncClock);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState !== 'hidden') {
+        syncClock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('pageshow', handleVisibilityOrFocus);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('pageshow', handleVisibilityOrFocus);
+    };
   }, []);
+
+  const effectiveWaitingNow = frozenWaitingNow ?? now;
+  const effectivePauseIntervals = frozenWaitingNow !== null ? [] : pauseIntervals;
 
   const getPlayer = (id: string) => playersMap.get(id);
 
@@ -256,6 +293,15 @@ export const GameListView: React.FC<GameListViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Queued Match Drag and Drop Reordering (대기 경기 드래그 순서 변경)
   const [draggedMatchId, setDraggedMatchId] = useState<string | null>(null);
   const [dragOverMatchId, setDragOverMatchId] = useState<string | null>(null);
@@ -285,8 +331,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
     return count;
   }, [cleanQuery, queuedMatches, playersMap]);
 
-  // Match card reordering drag handle & mobile long-touch state (PC 드래그 및 모바일 핸들/길게터치 드래그 순서 변경 지원)
-  const [dragHandleActiveMatchId, setDragHandleActiveMatchId] = useState<string | null>(null);
+  // Match card reordering pointer & mobile long-touch state (PC 마우스 드래그 및 모바일 길게터치 드래그 순서 변경 지원)
   const queuedMatchCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const queuedMatchesRef = useRef(queuedMatches);
   queuedMatchesRef.current = queuedMatches;
@@ -294,7 +339,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
   onUpdateQueuedMatchesRef.current = onUpdateQueuedMatches;
 
   const matchTouchPendingIdRef = useRef<string | null>(null);
-  const matchTouchFromHandleRef = useRef<boolean>(false);
+  const matchMouseFromScrollAreaRef = useRef<boolean>(false);
   const matchTouchStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const matchTouchLongPressTimerRef = useRef<number | null>(null);
   const matchTouchDragActiveIdRef = useRef<string | null>(null);
@@ -366,7 +411,6 @@ export const GameListView: React.FC<GameListViewProps> = ({
     didMatchTouchReorderRef.current = false;
     suppressMatchClickAfterDragRef.current = true;
     document.body.dataset.cardReorderDragging = 'true';
-    setDragHandleActiveMatchId(matchId);
     setDraggedMatchId(matchId);
     setDragOverMatchId(matchId);
     if (navigator.vibrate) {
@@ -377,13 +421,12 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
   const handleMatchTouchStart = (
     e: React.TouchEvent<HTMLDivElement>,
-    matchId: string,
-    fromHandle: boolean
+    matchId: string
   ) => {
     if (editingMatchRankId) return;
     if (e.touches.length !== 1) return;
     const target = e.target as HTMLElement;
-    if (!fromHandle && target.closest('input, select')) return;
+    if (target.closest('input, select, textarea, [data-queued-delete-btn="true"]')) return;
 
     const touch = e.touches[0];
     matchTouchStartPosRef.current = { x: touch.clientX, y: touch.clientY };
@@ -393,13 +436,8 @@ export const GameListView: React.FC<GameListViewProps> = ({
       matchTouchLongPressTimerRef.current = null;
     }
 
-    if (fromHandle) {
-      activateMatchTouchOrLongPressDrag(matchId);
-      return;
-    }
-
     matchTouchPendingIdRef.current = matchId;
-    matchTouchFromHandleRef.current = false;
+    matchMouseFromScrollAreaRef.current = false;
     matchTouchLongPressTimerRef.current = window.setTimeout(() => {
       if (matchTouchPendingIdRef.current === matchId) {
         activateMatchTouchOrLongPressDrag(matchId);
@@ -409,37 +447,32 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
   const handleMatchMouseDown = (
     e: React.MouseEvent<HTMLDivElement>,
-    matchId: string,
-    fromHandle: boolean
+    matchId: string
   ) => {
     if (e.button !== 0 || editingMatchRankId) return;
     const target = e.target as HTMLElement;
-    if (!fromHandle && target.closest('input, select')) return;
+    if (target.closest('input, select, textarea, [data-queued-delete-btn="true"]')) return;
 
-    if (fromHandle) {
-      setDragHandleActiveMatchId(matchId);
-    }
     matchTouchPendingIdRef.current = matchId;
-    matchTouchFromHandleRef.current = fromHandle;
+    matchMouseFromScrollAreaRef.current = Boolean(target.closest('[data-no-card-drag="true"]'));
     matchTouchStartPosRef.current = { x: e.clientX, y: e.clientY };
 
     if (matchTouchLongPressTimerRef.current) {
       window.clearTimeout(matchTouchLongPressTimerRef.current);
       matchTouchLongPressTimerRef.current = null;
     }
-    if (!fromHandle) {
-      matchTouchLongPressTimerRef.current = window.setTimeout(() => {
-        if (matchTouchPendingIdRef.current === matchId) {
-          activateMatchTouchOrLongPressDrag(matchId);
-        }
-      }, 220);
-    }
+    matchTouchLongPressTimerRef.current = window.setTimeout(() => {
+      if (matchTouchPendingIdRef.current === matchId) {
+        activateMatchTouchOrLongPressDrag(matchId);
+      }
+    }, 220);
   };
 
   useEffect(() => {
     const handleMatchPointerMoveCoord = (
       clientX: number,
       clientY: number,
+      isMouse: boolean,
       preventDefaultFn?: () => void
     ) => {
       if (matchTouchDragActiveIdRef.current) {
@@ -473,14 +506,25 @@ export const GameListView: React.FC<GameListViewProps> = ({
       }
 
       if (matchTouchPendingIdRef.current) {
-        const dist = Math.hypot(
-          clientX - matchTouchStartPosRef.current.x,
-          clientY - matchTouchStartPosRef.current.y
-        );
-        if (matchTouchFromHandleRef.current && dist > 3) {
-          if (preventDefaultFn) preventDefaultFn();
-          activateMatchTouchOrLongPressDrag(matchTouchPendingIdRef.current);
-        } else if (!matchTouchFromHandleRef.current && dist > 16) {
+        const dx = clientX - matchTouchStartPosRef.current.x;
+        const dy = clientY - matchTouchStartPosRef.current.y;
+        const dist = Math.hypot(dx, dy);
+        if (isMouse) {
+          if (!matchMouseFromScrollAreaRef.current && dist > 6) {
+            if (preventDefaultFn) preventDefaultFn();
+            activateMatchTouchOrLongPressDrag(matchTouchPendingIdRef.current);
+          } else if (matchMouseFromScrollAreaRef.current && Math.abs(dy) > 6 && Math.abs(dy) >= Math.abs(dx)) {
+            if (preventDefaultFn) preventDefaultFn();
+            activateMatchTouchOrLongPressDrag(matchTouchPendingIdRef.current);
+          } else if (matchMouseFromScrollAreaRef.current && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+            // Allow horizontal scroll inside DragScrollContainer
+            if (matchTouchLongPressTimerRef.current) {
+              window.clearTimeout(matchTouchLongPressTimerRef.current);
+              matchTouchLongPressTimerRef.current = null;
+            }
+            matchTouchPendingIdRef.current = null;
+          }
+        } else if (dist > 16) {
           if (matchTouchLongPressTimerRef.current) {
             window.clearTimeout(matchTouchLongPressTimerRef.current);
             matchTouchLongPressTimerRef.current = null;
@@ -513,7 +557,6 @@ export const GameListView: React.FC<GameListViewProps> = ({
         delete document.body.dataset.cardReorderDragging;
         setDraggedMatchId(null);
         setDragOverMatchId(null);
-        setDragHandleActiveMatchId(null);
         window.setTimeout(() => {
           suppressMatchClickAfterDragRef.current = false;
         }, 320);
@@ -524,14 +567,14 @@ export const GameListView: React.FC<GameListViewProps> = ({
       if (!matchTouchDragActiveIdRef.current && !matchTouchPendingIdRef.current) return;
       if (e.touches.length !== 1) return;
       const touch = e.touches[0];
-      handleMatchPointerMoveCoord(touch.clientX, touch.clientY, () => {
+      handleMatchPointerMoveCoord(touch.clientX, touch.clientY, false, () => {
         if (e.cancelable) e.preventDefault();
       });
     };
 
     const onWindowMouseMove = (e: MouseEvent) => {
       if (!matchTouchDragActiveIdRef.current && !matchTouchPendingIdRef.current) return;
-      handleMatchPointerMoveCoord(e.clientX, e.clientY, () => {
+      handleMatchPointerMoveCoord(e.clientX, e.clientY, true, () => {
         e.preventDefault();
       });
     };
@@ -548,65 +591,17 @@ export const GameListView: React.FC<GameListViewProps> = ({
       window.removeEventListener('touchcancel', finishMatchTouchOrPointerDrag);
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', finishMatchTouchOrPointerDrag);
+      if (matchTouchLongPressTimerRef.current) {
+        window.clearTimeout(matchTouchLongPressTimerRef.current);
+        matchTouchLongPressTimerRef.current = null;
+      }
+      delete document.body.dataset.cardReorderDragging;
     };
   }, [
     activateMatchTouchOrLongPressDrag,
     executeQueuedMatchReorder,
     findQueuedMatchCardIdAtPoint,
   ]);
-
-  const handleMatchDragStart = (e: React.DragEvent<HTMLDivElement>, matchId: string) => {
-    if (matchTouchDragActiveIdRef.current) {
-      e.preventDefault();
-      return;
-    }
-    const target = e.target as HTMLElement;
-    if (target.closest('[data-no-card-drag]') || dragHandleActiveMatchId !== matchId) {
-      e.preventDefault();
-      return;
-    }
-    if (matchTouchLongPressTimerRef.current) {
-      window.clearTimeout(matchTouchLongPressTimerRef.current);
-      matchTouchLongPressTimerRef.current = null;
-    }
-    matchTouchPendingIdRef.current = null;
-    e.dataTransfer.setData('text/plain', matchId);
-    e.dataTransfer.effectAllowed = 'move';
-    setDraggedMatchId(matchId);
-  };
-
-  const handleMatchDragOver = (e: React.DragEvent<HTMLDivElement>, matchId: string) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    if (dragOverMatchId !== matchId) {
-      setDragOverMatchId(matchId);
-    }
-  };
-
-  const handleMatchDrop = (e: React.DragEvent<HTMLDivElement>, targetMatchId: string) => {
-    e.preventDefault();
-    const sourceMatchId = draggedMatchId || e.dataTransfer.getData('text/plain');
-    if (!sourceMatchId || sourceMatchId === targetMatchId) {
-      setDraggedMatchId(null);
-      setDragOverMatchId(null);
-      setDragHandleActiveMatchId(null);
-      return;
-    }
-
-    if (executeQueuedMatchReorder(sourceMatchId, targetMatchId)) {
-      soundEffects.playRacketHit();
-    }
-
-    setDraggedMatchId(null);
-    setDragOverMatchId(null);
-    setDragHandleActiveMatchId(null);
-  };
-
-  const handleMatchDragEnd = () => {
-    setDraggedMatchId(null);
-    setDragOverMatchId(null);
-    setDragHandleActiveMatchId(null);
-  };
 
   // Notification state for alerts and Cone Movement (꼬깔 이동 알림 - 확인 버튼만 제공)
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -636,6 +631,14 @@ export const GameListView: React.FC<GameListViewProps> = ({
   // Match Rank / Sequence Number Direct Editing (대기 순서 번호 직접 변경)
   const [editingMatchRankId, setEditingMatchRankId] = useState<string | null>(null);
   const [tempMatchRankValue, setTempMatchRankValue] = useState<string>('');
+  const editMatchRankInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (editingMatchRankId && editMatchRankInputRef.current) {
+      editMatchRankInputRef.current.focus();
+      editMatchRankInputRef.current.select();
+    }
+  }, [editingMatchRankId]);
 
   // Local conflict target courts state when duplicate player warning occurs
   const [localConflictTargetCourts, setLocalConflictTargetCourts] = useState<Record<string, number>>({});
@@ -682,9 +685,13 @@ export const GameListView: React.FC<GameListViewProps> = ({
     currentPlayersNames: string;
   } | null>(null);
 
-  // Clean up activeAssignCourtNumber if court is removed or its active cone becomes gray (other club)
+  // Clean up activeAssignCourtNumber if queue empties, court is removed, or its active cone becomes gray (other club)
   useEffect(() => {
     if (activeAssignCourtNumber === null) return;
+    if (queuedMatches.length === 0) {
+      setActiveAssignCourtNumber(null);
+      return;
+    }
     const target = (courts || []).find(
       (c) => Number(c.courtNumber) === Number(activeAssignCourtNumber)
     );
@@ -696,7 +703,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
     if (cones[0]?.color === 'gray') {
       setActiveAssignCourtNumber(null);
     }
-  }, [activeAssignCourtNumber, courts]);
+  }, [activeAssignCourtNumber, courts, queuedMatches.length]);
 
   const [localSwapSelection, setLocalSwapSelection] = useState<{
     matchId: string;
@@ -750,6 +757,70 @@ export const GameListView: React.FC<GameListViewProps> = ({
   const hasActiveConflictDisplay =
     Object.keys(mergedConflictMatchTargetCourts).length > 0 ||
     Boolean(conflictMatchPlayers && Object.keys(conflictMatchPlayers).length > 0);
+
+  const hasGameListBackLayer = Boolean(
+    statusConfirmPlayer !== null ||
+      confirmCompleteAndAssignModal !== null ||
+      warningAlertModal !== null ||
+      coneMoveToast !== null ||
+      toastMessage !== null ||
+      editingMatchRankId !== null ||
+      activeAssignCourtNumber !== null ||
+      swapSelection !== null ||
+      selectedParticipantIds.length > 0 ||
+      hasActiveConflictDisplay ||
+      playerSearchQuery.trim().length > 0
+  );
+
+  useBackHandler(() => {
+    if (statusConfirmPlayer !== null) {
+      setStatusConfirmPlayer(null);
+      return true;
+    }
+    if (confirmCompleteAndAssignModal !== null) {
+      setConfirmCompleteAndAssignModal(null);
+      return true;
+    }
+    if (warningAlertModal !== null) {
+      setWarningAlertModal(null);
+      return true;
+    }
+    if (coneMoveToast !== null) {
+      setConeMoveToast(null);
+      return true;
+    }
+    if (toastMessage !== null) {
+      setToastMessage(null);
+      setToastPlayerNames(null);
+      return true;
+    }
+    if (editingMatchRankId !== null) {
+      setEditingMatchRankId(null);
+      return true;
+    }
+    if (activeAssignCourtNumber !== null) {
+      setActiveAssignCourtNumber(null);
+      return true;
+    }
+    if (swapSelection !== null) {
+      setSwapSelection(null);
+      return true;
+    }
+    if (selectedParticipantIds.length > 0) {
+      setSelectedParticipantIds([]);
+      return true;
+    }
+    if (hasActiveConflictDisplay) {
+      setLocalConflictTargetCourts({});
+      onClearConflictHighlight?.();
+      return true;
+    }
+    if (playerSearchQuery.trim().length > 0) {
+      setPlayerSearchQuery('');
+      return true;
+    }
+    return false;
+  }, hasGameListBackLayer);
 
   useEffect(() => {
     if (!hasActiveConflictDisplay || warningAlertModal !== null) return;
@@ -944,10 +1015,10 @@ export const GameListView: React.FC<GameListViewProps> = ({
       const p4 = currentCourtMatch ? getPlayer(currentCourtMatch.teamB.player2Id) : null;
 
       const currentPlayersNames = [
-        formatPlayerDisplayName(p1),
-        formatPlayerDisplayName(p2),
-        formatPlayerDisplayName(p3),
-        formatPlayerDisplayName(p4),
+        p1?.name || currentCourtMatch?.playerSnapshots?.[currentCourtMatch.teamA.player1Id]?.name,
+        p2?.name || currentCourtMatch?.playerSnapshots?.[currentCourtMatch.teamA.player2Id]?.name,
+        p3?.name || currentCourtMatch?.playerSnapshots?.[currentCourtMatch.teamB.player1Id]?.name,
+        p4?.name || currentCourtMatch?.playerSnapshots?.[currentCourtMatch.teamB.player2Id]?.name,
       ]
         .filter(Boolean)
         .join(' • ');
@@ -1061,21 +1132,30 @@ export const GameListView: React.FC<GameListViewProps> = ({
         message: '타코트에 동일한 선수가 운동중 입니다',
         courtNumber: c.courtNumber,
       });
-    } else {
+    } else if (res === 'assigned') {
       const assignedPlayers = [
-        formatPlayerDisplayName(getPlayer(match.teamA.player1Id) || match.playerSnapshots?.[match.teamA.player1Id]),
-        formatPlayerDisplayName(getPlayer(match.teamA.player2Id) || match.playerSnapshots?.[match.teamA.player2Id]),
-        formatPlayerDisplayName(getPlayer(match.teamB.player1Id) || match.playerSnapshots?.[match.teamB.player1Id]),
-        formatPlayerDisplayName(getPlayer(match.teamB.player2Id) || match.playerSnapshots?.[match.teamB.player2Id]),
+        (getPlayer(match.teamA.player1Id) || match.playerSnapshots?.[match.teamA.player1Id])?.name?.trim() || '',
+        (getPlayer(match.teamA.player2Id) || match.playerSnapshots?.[match.teamA.player2Id])?.name?.trim() || '',
+        (getPlayer(match.teamB.player1Id) || match.playerSnapshots?.[match.teamB.player1Id])?.name?.trim() || '',
+        (getPlayer(match.teamB.player2Id) || match.playerSnapshots?.[match.teamB.player2Id])?.name?.trim() || '',
       ].filter(Boolean);
       showToast(
-        `${formatCourtName(extractCourtNumberLabel(c.label, c.courtNumber))}에 대기 경기를 즉시 투입하였습니다!`,
+        `${formatCourtName(extractCourtNumberLabel(c.label, c.courtNumber))} 경기 시작!`,
         assignedPlayers
       );
       setActiveAssignCourtNumber(null);
       setLocalConflictTargetCourts({});
       if (onClearConflictHighlight) {
         onClearConflictHighlight();
+      }
+    } else {
+      setActiveAssignCourtNumber(null);
+      if (match.isSpecialMatch) {
+        setWarningAlertModal({
+          title: '스페셜 게임 대기 중',
+          message:
+            '모든 선수의 배정 순서에 맞게 차례가 되어 무지개 오로라 애니메이션이 켜졌을 때 n코트 버튼으로 코트에 배정할 수 있습니다.',
+        });
       }
     }
   };
@@ -1720,22 +1800,22 @@ export const GameListView: React.FC<GameListViewProps> = ({
             handlePlayerClick(matchId, player.id, matchType, team, slot);
           }
         }}
-        className={`inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-lg text-xs text-slate-200 transition-all cursor-pointer shrink-0 touch-manipulation ${
+        className={`inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-lg text-xs text-slate-800 dark:text-slate-200 transition-all cursor-pointer shrink-0 touch-manipulation ${
           isSameSelectedPlayer
-            ? 'bg-orange-500/25 border-2 border-orange-400 ring-1 ring-orange-400/50 shadow-[0_0_12px_rgba(249,115,22,0.45)] animate-pulse z-10'
+            ? 'bg-orange-100/90 dark:bg-orange-500/25 border-2 border-orange-500 dark:border-orange-400 ring-1 ring-orange-400/50 shadow-[0_0_10px_rgba(249,115,22,0.28)] dark:shadow-[0_0_12px_rgba(249,115,22,0.45)] animate-pulse z-10'
             : isSearchMatched
-            ? 'bg-amber-500/25 border-2 border-amber-400 ring-2 ring-amber-400 scale-105 shadow-[0_0_14px_rgba(251,191,36,0.55)] animate-pulse z-10'
+            ? 'bg-amber-100/90 dark:bg-amber-500/25 border-2 border-amber-500 dark:border-amber-400 ring-2 ring-amber-400/80 dark:ring-amber-400 scale-105 shadow-[0_0_10px_rgba(245,158,11,0.3)] dark:shadow-[0_0_14px_rgba(251,191,36,0.55)] animate-pulse z-10'
             : isSameCourt
-            ? 'bg-orange-500/20 border-2 border-transparent shadow-[0_0_10px_rgba(249,115,22,0.3)] animate-pulse z-10'
+            ? 'bg-orange-100/75 dark:bg-orange-500/20 border-2 border-transparent shadow-[0_0_8px_rgba(249,115,22,0.2)] dark:shadow-[0_0_10px_rgba(249,115,22,0.35)] animate-pulse z-10'
             : isConflictDuplicate
-            ? 'bg-orange-950/70 border-2 border-orange-500 ring-2 ring-orange-400/90 shadow-[0_0_12px_rgba(249,115,22,0.55)] animate-pulse z-10'
+            ? 'bg-orange-100/95 dark:bg-orange-950/70 border-2 border-orange-500 ring-2 ring-orange-400/75 dark:ring-orange-400/90 shadow-[0_0_10px_rgba(249,115,22,0.32)] dark:shadow-[0_0_12px_rgba(249,115,22,0.55)] animate-pulse z-10'
             : isConflictOtherCourtPlaying
-            ? 'bg-orange-500/20 border-2 border-transparent shadow-[0_0_10px_rgba(249,115,22,0.3)] animate-pulse z-10'
+            ? 'bg-orange-100/70 dark:bg-orange-500/20 border-2 border-transparent shadow-[0_0_8px_rgba(249,115,22,0.2)] dark:shadow-[0_0_10px_rgba(249,115,22,0.35)] animate-pulse z-10'
             : isEligibleTarget
-            ? 'bg-slate-900 border border-amber-500/50 hover:border-amber-400 hover:bg-amber-500/10'
+            ? 'bg-white dark:bg-slate-900 border border-amber-500/50 hover:border-amber-400 hover:bg-amber-500/10'
             : isPlayerLastMatchCompleted(player)
-            ? 'bg-slate-900/90 border border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
-            : 'bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800'
+            ? 'bg-white/90 dark:bg-slate-900/90 border border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
+            : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800'
         }`}
         title={
           isExactSelected
@@ -1756,10 +1836,10 @@ export const GameListView: React.FC<GameListViewProps> = ({
         <span
           className={`font-bold whitespace-nowrap ${
             isPlayerLastMatchCompleted(player)
-              ? 'text-slate-300'
+              ? 'text-slate-700 dark:text-slate-300'
               : player.gender === 'M'
-              ? 'text-blue-400'
-              : 'text-pink-400'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-pink-600 dark:text-pink-400'
           }`}
         >
           {player.name}
@@ -1773,33 +1853,33 @@ export const GameListView: React.FC<GameListViewProps> = ({
         {player.specialStatus === 'resting' && (
           <span
             title="휴식중"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 text-amber-300 border border-amber-400/60 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.5)] shrink-0"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-400/60 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.5)] shrink-0"
           >
-            <Coffee className="w-2.5 h-2.5 text-amber-300" />
+            <Coffee className="w-2.5 h-2.5 text-amber-700 dark:text-amber-300" />
           </span>
         )}
         {player.specialStatus === 'lesson' && (
           <span
             title="레슨중"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 text-indigo-300 border border-indigo-400/60 animate-pulse shadow-[0_0_8px_rgba(129,140,248,0.5)] shrink-0"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 border border-indigo-400/60 animate-pulse shadow-[0_0_8px_rgba(129,140,248,0.5)] shrink-0"
           >
-            <GraduationCap className="w-2.5 h-2.5 text-indigo-300" />
+            <GraduationCap className="w-2.5 h-2.5 text-indigo-700 dark:text-indigo-300" />
           </span>
         )}
         {player.specialStatus === 'last_match' && !isPlayerLastMatchCompleted(player) && (
           <span
             title="마지막판!"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 text-rose-300 border border-rose-400/60 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.5)] shrink-0"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-400/60 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.5)] shrink-0"
           >
-            <Flag className="w-2.5 h-2.5 text-rose-300" />
+            <Flag className="w-2.5 h-2.5 text-rose-700 dark:text-rose-300" />
           </span>
         )}
         {isPlayerLastMatchCompleted(player) && (
           <span
             title="퇴장(마지막판 완료)"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-slate-800/90 text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-slate-100/90 dark:bg-slate-800/90 text-slate-800 dark:text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
           >
-            <DoorOpen className="w-2.5 h-2.5 text-slate-200" />
+            <DoorOpen className="w-2.5 h-2.5 text-slate-800 dark:text-slate-200" />
           </span>
         )}
       </button>
@@ -1848,38 +1928,38 @@ export const GameListView: React.FC<GameListViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`w-fit max-w-full rounded-2xl bg-slate-900 border-2 shadow-2xl shadow-black/90 p-5 space-y-4 animate-in zoom-in-95 duration-150 ${
+            className={`w-fit max-w-full rounded-2xl bg-white dark:bg-slate-900 border-2 shadow-2xl shadow-slate-900/10 dark:shadow-black/90 p-5 space-y-4 animate-in zoom-in-95 duration-150 ${
               coneMoveToast.isOurTurn
-                ? 'border-emerald-400/80 text-emerald-200'
-                : 'border-slate-500 text-slate-200'
+                ? 'border-emerald-400/80 text-emerald-800 dark:text-emerald-200'
+                : 'border-slate-500 text-slate-800 dark:text-slate-200'
             }`}
           >
             <div className="flex items-start gap-3">
               <div
                 className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
                   coneMoveToast.isOurTurn
-                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-400'
-                    : 'bg-slate-800 border-slate-600 text-slate-300'
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300'
                 }`}
               >
                 <RotateCw className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-sm sm:text-base font-extrabold text-white flex items-center gap-2 flex-wrap whitespace-nowrap">
+                <div className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap whitespace-nowrap">
                   <span>{coneMoveToast.courtLabel} 꼬깔 회전</span>
                   <span
                     className={`text-[11px] px-2 py-0.5 rounded-full font-bold border ${
                       coneMoveToast.isOurTurn
-                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                        : 'bg-slate-800 border-slate-600 text-slate-300'
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300'
                     }`}
                   >
                     {coneMoveToast.isOurTurn ? '우리클럽 차례 (배정 가능)' : '다른클럽 차례'}
                   </span>
                 </div>
-                <p className="text-xs text-slate-200 mt-1 font-semibold leading-relaxed whitespace-nowrap">
+                <p className="text-xs text-slate-800 dark:text-slate-200 mt-1 font-semibold leading-relaxed whitespace-pre-line break-keep break-words">
                   {coneMoveToast.isOurTurn
-                    ? `${coneMoveToast.courtLabel}에 대기자 를 배정해 주세요.`
+                    ? `${coneMoveToast.courtLabel}에 대기자를 배정해 주세요.`
                     : `${coneMoveToast.courtLabel}의 꼬깔이 회전하였습니다.`}
                 </p>
                 {coneMoveToast.cones.length > 0 && (
@@ -1889,7 +1969,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         key={cone.id || idx}
                         className={`p-0.5 rounded transition-all ${
                           idx === coneMoveToast.nextIndex
-                            ? 'bg-slate-800 ring-1 ring-amber-400 scale-110'
+                            ? 'bg-slate-100 dark:bg-slate-800 ring-1 ring-amber-400 scale-110'
                             : 'opacity-45 scale-90'
                         }`}
                       >
@@ -1943,26 +2023,29 @@ export const GameListView: React.FC<GameListViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-fit max-w-full rounded-2xl bg-slate-900 border-2 border-amber-400/80 shadow-2xl shadow-black/90 p-5 space-y-3.5 animate-in zoom-in-95 duration-150 flex flex-col items-center text-center"
+            className="w-fit max-w-full rounded-2xl bg-white dark:bg-slate-900 border-2 border-amber-400/80 shadow-2xl shadow-slate-900/10 dark:shadow-black/90 p-5 space-y-3.5 animate-in zoom-in-95 duration-150 flex flex-col items-center text-center"
           >
             <div className="flex items-center justify-center gap-3">
               <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
               </div>
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-bold text-amber-200 leading-relaxed break-keep">
+                <p className="text-sm font-bold text-amber-800 dark:text-amber-200 leading-relaxed break-keep">
                   {toastMessage}
                 </p>
               </div>
             </div>
 
             {toastPlayerNames && toastPlayerNames.length > 0 && (
-              <div className="w-full px-4 py-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-center flex flex-col items-center justify-center">
-                <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-200 whitespace-nowrap">
+              <div className="w-full px-4 py-2.5 rounded-xl bg-slate-100/80 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-1 text-center flex flex-col items-center justify-center">
+                <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap text-center">
+                  배정된 경기
+                </div>
+                <div className="flex items-center justify-center flex-wrap gap-x-1.5 gap-y-0.5 text-xs font-bold text-slate-800 dark:text-slate-200">
                   {toastPlayerNames.map((name, idx) => (
                     <React.Fragment key={idx}>
                       {idx > 0 && <span className="text-slate-500 text-[10px]">•</span>}
-                      <span>{name}</span>
+                      <span className="whitespace-nowrap">{name}</span>
                     </React.Fragment>
                   ))}
                 </div>
@@ -1994,17 +2077,17 @@ export const GameListView: React.FC<GameListViewProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-fit max-w-full rounded-2xl bg-slate-900 border-2 border-rose-500/80 text-white shadow-2xl shadow-black/90 p-5 space-y-4 animate-in zoom-in-95 duration-150"
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border-2 border-rose-500/80 text-slate-900 dark:text-white shadow-2xl shadow-slate-900/10 dark:shadow-black/90 p-5 space-y-4 overflow-hidden animate-in zoom-in-95 duration-150"
           >
             <div className="flex items-start gap-3">
-              <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400 border border-rose-500/30 shrink-0">
+              <div className="p-2 rounded-xl bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/30 shrink-0">
                 <AlertTriangle className="w-5 h-5" />
               </div>
-              <div className="space-y-1 min-w-0">
-                <h3 className="font-bold text-base text-rose-300">
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <h3 className="font-bold text-base text-rose-700 dark:text-rose-300 break-keep">
                   {warningAlertModal.title}
                 </h3>
-                <p className="text-xs text-slate-200 leading-relaxed font-semibold whitespace-nowrap">
+                <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed font-semibold whitespace-pre-line break-keep break-words">
                   {warningAlertModal.message}
                 </p>
               </div>
@@ -2031,10 +2114,14 @@ export const GameListView: React.FC<GameListViewProps> = ({
         );
         const livePlayerNames = liveCourtMatch
           ? [
-              formatPlayerDisplayName(getPlayer(liveCourtMatch.teamA.player1Id)),
-              formatPlayerDisplayName(getPlayer(liveCourtMatch.teamA.player2Id)),
-              formatPlayerDisplayName(getPlayer(liveCourtMatch.teamB.player1Id)),
-              formatPlayerDisplayName(getPlayer(liveCourtMatch.teamB.player2Id)),
+              getPlayer(liveCourtMatch.teamA.player1Id)?.name ||
+                liveCourtMatch.playerSnapshots?.[liveCourtMatch.teamA.player1Id]?.name,
+              getPlayer(liveCourtMatch.teamA.player2Id)?.name ||
+                liveCourtMatch.playerSnapshots?.[liveCourtMatch.teamA.player2Id]?.name,
+              getPlayer(liveCourtMatch.teamB.player1Id)?.name ||
+                liveCourtMatch.playerSnapshots?.[liveCourtMatch.teamB.player1Id]?.name,
+              getPlayer(liveCourtMatch.teamB.player2Id)?.name ||
+                liveCourtMatch.playerSnapshots?.[liveCourtMatch.teamB.player2Id]?.name,
             ].filter(Boolean)
           : confirmCompleteAndAssignModal.currentPlayersNames
               .split(/\s*•\s*|\s*,\s*/)
@@ -2048,22 +2135,22 @@ export const GameListView: React.FC<GameListViewProps> = ({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="w-fit max-w-full rounded-2xl bg-slate-900 border-2 border-amber-400/80 text-white shadow-2xl shadow-black/90 p-5 space-y-3.5 animate-in zoom-in-95 duration-150 flex flex-col items-center text-center"
+              className="w-fit max-w-full rounded-2xl bg-white dark:bg-slate-900 border-2 border-amber-400/80 text-slate-900 dark:text-white shadow-2xl shadow-slate-900/10 dark:shadow-black/90 p-5 space-y-3.5 animate-in zoom-in-95 duration-150 flex flex-col items-center text-center"
             >
               <div className="flex items-center justify-center gap-2">
-                <div className="p-1.5 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-400/30 shrink-0">
+                <div className="p-1.5 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-400/30 shrink-0">
                   <CheckCircle className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-base text-amber-300 whitespace-nowrap">
-                  {confirmCompleteAndAssignModal.courtLabel} 다음 대기열 배정
+                <h3 className="font-bold text-base text-amber-700 dark:text-amber-300 whitespace-nowrap">
+                  {confirmCompleteAndAssignModal.courtLabel} 경기 종료!
                 </h3>
               </div>
 
-              <div className="w-fit max-w-full mx-auto px-4 py-2.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1 text-center flex flex-col items-center justify-center">
-                <div className="text-[11px] font-bold text-slate-400 whitespace-nowrap text-center">
+              <div className="w-fit max-w-full mx-auto px-4 py-2.5 rounded-xl bg-slate-100/80 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-1 text-center flex flex-col items-center justify-center">
+                <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap text-center">
                   완료된 경기
                 </div>
-                <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-200 whitespace-nowrap">
+                <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
                   {livePlayerNames.map((name, idx) => (
                     <React.Fragment key={idx}>
                       {idx > 0 && <span className="text-slate-500 text-[10px]">•</span>}
@@ -2073,11 +2160,11 @@ export const GameListView: React.FC<GameListViewProps> = ({
                 </div>
               </div>
 
-              <div className="w-full flex items-center justify-center gap-2.5 pt-2 border-t border-slate-800">
+              <div className="w-full flex items-center justify-center gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setConfirmCompleteAndAssignModal(null)}
-                  className="flex-1 min-w-[100px] px-8 py-2.5 text-xs font-semibold rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 transition-all cursor-pointer text-center"
+                  className="flex-1 min-w-[100px] px-8 py-2.5 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-all cursor-pointer text-center"
                 >
                   취소
                 </button>
@@ -2100,12 +2187,12 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
       {/* Swap In-Progress Alert Banner */}
       {swapSelection && (
-        <div className="p-3.5 rounded-xl bg-amber-500/20 border border-amber-400/60 text-white flex flex-wrap items-center justify-between gap-3 animate-pulse">
+        <div className="p-3.5 rounded-xl bg-amber-500/20 border border-amber-400/60 text-slate-900 dark:text-white flex flex-wrap items-center justify-between gap-3 animate-pulse">
           <div className="flex items-center gap-2 text-xs">
-            <ArrowLeftRight className="w-4 h-4 text-amber-400 shrink-0" />
+            <ArrowLeftRight className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span>
               교체 대기 중:{' '}
-              <strong className="text-amber-300 font-bold underline">
+              <strong className="text-amber-700 dark:text-amber-300 font-bold underline">
                 {getPlayer(swapSelection.playerId)?.name}
               </strong>
               ({swapSelection.type === 'bench'
@@ -2120,7 +2207,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
           </div>
           <button
             onClick={() => setSwapSelection(null)}
-            className="px-2.5 py-1 text-xs font-semibold bg-slate-900/80 hover:bg-slate-900 rounded-lg text-slate-300 hover:text-white transition-colors flex items-center gap-1 cursor-pointer shrink-0"
+            className="px-2.5 py-1 text-xs font-semibold bg-white/80 dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-900 rounded-lg text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors flex items-center gap-1 cursor-pointer shrink-0"
           >
             <X className="w-3 h-3" />
             <span>교체 취소</span>
@@ -2132,64 +2219,40 @@ export const GameListView: React.FC<GameListViewProps> = ({
       <div className="space-y-3">
         <div className="space-y-3">
           <div className="flex items-center gap-1.5 sm:gap-2 flex-nowrap w-full overflow-x-auto no-scrollbar">
-            <h1 className="text-lg font-bold text-white flex items-center gap-2 shrink-0 whitespace-nowrap">
-              <Layers className="w-5 h-5 text-amber-400 shrink-0" />
+            <h1 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2 shrink-0 whitespace-nowrap">
+              <Layers className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>게임 목록</span>
             </h1>
 
-            {options && onOpenGenerateModal && (
-              <button
-                type="button"
-                onClick={() => {
-                  soundEffects.playRacketHit();
-                  onOpenGenerateModal();
-                }}
-                title="클릭하여 복식 조 편성 방식(실력 밸런스 / 완전 랜덤 / 복식 우선 / 혼복 우선) 변경"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 hover:border-emerald-500/50 text-slate-300 hover:text-white transition-all cursor-pointer text-[11px] sm:text-xs shadow-sm whitespace-nowrap shrink-0"
-              >
-                {options.mode === 'balanced' ? (
-                  <>
-                    <Scale className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="font-bold text-emerald-400">실력 밸런스</span>
-                  </>
-                ) : options.mode === 'random' ? (
-                  <>
-                    <Shuffle className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="font-bold text-emerald-400">완전 랜덤</span>
-                  </>
-                ) : options.mode === 'doubles_only' ? (
-                  <>
-                    <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="font-bold text-emerald-400">복식 우선</span>
-                  </>
-                ) : (
-                  <>
-                    <Users2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="font-bold text-emerald-400">혼복 우선</span>
-                  </>
-                )}
-                <SlidersHorizontal className="w-3 h-3 text-slate-400 shrink-0" />
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                if (queuedMatches.length === 0) return;
-                soundEffects.playRacketHit();
-                onClearAllQueue();
-              }}
-              disabled={queuedMatches.length === 0}
-              title="대기열 전체 비우기 (미리 생성된 다음 경기 대기열 초기화)"
-              className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                queuedMatches.length > 0
-                  ? 'text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/30 cursor-pointer'
-                  : 'text-slate-500 bg-slate-800/40 border border-slate-800 opacity-50 cursor-not-allowed'
-              }`}
-            >
-              <Trash2 className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              <span>대기열 전체 비우기</span>
-            </button>
+            {options && onOpenGenerateModal && (() => {
+              const optLabels = formatMatchOptionLabels(options);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEffects.playRacketHit();
+                    onOpenGenerateModal();
+                  }}
+                  title={`클릭하여 복식 조 편성 방식 변경 (현재: ${optLabels.fullTooltipLabel})`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 hover:border-emerald-500/50 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-all cursor-pointer text-[11px] sm:text-xs shadow-sm whitespace-nowrap shrink-0"
+                >
+                  {optLabels.mode === 'balanced' ? (
+                    <Scale className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : optLabels.mode === 'skill_first' ? (
+                    <Award className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <Shuffle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  )}
+                  <span className="font-bold text-emerald-600 dark:text-emerald-400">{optLabels.modeLabel}</span>
+                  {optLabels.genderPriorityLabel && (
+                    <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded leading-none">
+                      {optLabels.genderPriorityLabel}
+                    </span>
+                  )}
+                  <SlidersHorizontal className="w-3 h-3 text-slate-500 dark:text-slate-400 shrink-0" />
+                </button>
+              );
+            })()}
           </div>
 
           <div className="grid grid-cols-2 gap-1.5 sm:gap-2 w-full">
@@ -2200,9 +2263,9 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   onGenerateSpecificQueueMatch?.('MD');
                 }}
                 title="대기 인원 중 남성 4명으로 남복 경기 생성하여 대기열에 추가"
-                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-blue-300 hover:text-white bg-blue-500/15 hover:bg-blue-500/30 border border-blue-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-blue-500/20 active:scale-98"
+                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-black dark:text-white bg-blue-500/15 hover:bg-blue-500/30 border border-blue-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-blue-500/20 active:scale-98"
               >
-                <span>
+                <span className="text-black dark:text-white">
                   남복<span className="hidden sm:inline"> 생성</span>
                 </span>
               </button>
@@ -2212,9 +2275,9 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   onGenerateSpecificQueueMatch?.('WD');
                 }}
                 title="대기 인원 중 여성 4명으로 여복 경기 생성하여 대기열에 추가"
-                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-pink-300 hover:text-white bg-pink-500/15 hover:bg-pink-500/30 border border-pink-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-pink-500/20 active:scale-98"
+                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-black dark:text-white bg-pink-500/15 hover:bg-pink-500/30 border border-pink-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-pink-500/20 active:scale-98"
               >
-                <span>
+                <span className="text-black dark:text-white">
                   여복<span className="hidden sm:inline"> 생성</span>
                 </span>
               </button>
@@ -2224,9 +2287,9 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   onGenerateSpecificQueueMatch?.('XD');
                 }}
                 title="대기 인원 중 혼합복식(남2+여2 또는 3:1) 경기 생성하여 대기열에 추가"
-                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-emerald-300 hover:text-white bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-emerald-500/20 active:scale-98"
+                className="w-full px-1.5 sm:px-3 py-2 text-xs sm:text-sm font-bold text-black dark:text-white bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/40 rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer whitespace-nowrap min-h-[38px] shadow-md shadow-emerald-500/20 active:scale-98"
               >
-                <span>
+                <span className="text-black dark:text-white">
                   혼복<span className="hidden sm:inline"> 생성</span>
                 </span>
               </button>
@@ -2258,19 +2321,19 @@ export const GameListView: React.FC<GameListViewProps> = ({
         <div className="space-y-2">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full">
             <div className="relative w-full sm:w-64 md:w-80 lg:w-96 sm:shrink-0">
-              <Search className="w-4 h-4 text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-amber-600 dark:text-amber-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={playerSearchQuery}
                 onChange={(e) => setPlayerSearchQuery(e.target.value)}
                 placeholder="대기열 선수 검색"
-                className="w-full pl-9 pr-9 py-2 bg-slate-900 border border-slate-700/80 focus:border-amber-400 focus:ring-2 focus:ring-amber-400/40 rounded-xl text-xs text-white placeholder-slate-500 outline-none transition-all shadow-inner"
+                className="w-full pl-9 pr-9 py-2 bg-white dark:bg-slate-900 border border-slate-300/80 dark:border-slate-700/80 focus:border-amber-400 focus:ring-2 focus:ring-amber-400/40 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-500 outline-none transition-all shadow-inner"
               />
               {playerSearchQuery && (
                 <button
                   type="button"
                   onClick={() => setPlayerSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-md transition-colors cursor-pointer"
                   title="검색어 지우기"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -2288,7 +2351,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                     onGoToCourtsTab?.();
                   }}
                   title="코트 현황으로 이동하여 코트를 추가합니다"
-                  className="flex-1 px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 hover:text-amber-300 border border-amber-500/30 transition-all cursor-pointer flex items-center justify-center whitespace-nowrap active:scale-95"
+                  className="flex-1 px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-400 hover:text-amber-700 dark:hover:text-amber-300 border border-amber-500/30 transition-all cursor-pointer flex items-center justify-center whitespace-nowrap active:scale-95"
                 >
                   <span>코트 추가 필요</span>
                 </button>
@@ -2313,15 +2376,15 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   // 3. 우리클럽 꼬깔 진행 중 -> 빨강색 (Red)
                   const buttonColorClasses = c.isOtherClub
                     ? isActive
-                      ? 'bg-slate-700 text-white border border-slate-300 ring-2 ring-slate-300/90 shadow-[0_0_16px_rgba(148,163,184,0.85)] animate-pulse'
-                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700'
+                      ? 'bg-slate-200 dark:bg-slate-700 text-black dark:text-white border border-slate-300 ring-2 ring-slate-300/90 shadow-[0_0_16px_rgba(148,163,184,0.85)] animate-pulse'
+                      : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-black dark:text-white border border-slate-300 dark:border-slate-700'
                     : !c.isOccupied
                     ? isActive
-                      ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400 ring-2 ring-emerald-400/90 shadow-[0_0_16px_rgba(16,185,129,0.85)] animate-pulse'
-                      : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 hover:text-emerald-300 border border-emerald-500/30'
+                      ? 'bg-emerald-500/30 text-black dark:text-white border border-emerald-400 ring-2 ring-emerald-400/90 shadow-[0_0_16px_rgba(16,185,129,0.85)] animate-pulse'
+                      : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-black dark:text-white border border-emerald-500/30'
                     : isActive
-                    ? 'bg-rose-500/30 text-rose-200 border border-rose-400 ring-2 ring-rose-400/90 shadow-[0_0_16px_rgba(244,63,94,0.85)] animate-pulse'
-                    : 'bg-rose-500/10 hover:bg-rose-500/25 text-rose-300 hover:text-white border border-rose-500/30';
+                    ? 'bg-rose-500/30 text-black dark:text-white border border-rose-400 ring-2 ring-rose-400/90 shadow-[0_0_16px_rgba(244,63,94,0.85)] animate-pulse'
+                    : 'bg-rose-500/10 hover:bg-rose-500/25 text-black dark:text-white border border-rose-500/30';
 
                   return (
                     <button
@@ -2338,7 +2401,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                           ? `${courtLabel} (빈 코트) - 선택 시 대기열 경기를 배정합니다`
                           : `${courtLabel} (우리클럽 꼬깔 진행 중) - 선택 시 경기를 완료하고 대기열 경기를 배정합니다`
                       }
-                      className={`flex-1 basis-0 min-w-0 px-1.5 sm:px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap truncate active:scale-95 ${buttonColorClasses}`}
+                      className={`flex-1 basis-0 min-w-0 px-1.5 sm:px-2.5 py-1 text-xs font-bold text-black dark:text-white rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap truncate active:scale-95 ${buttonColorClasses}`}
                     >
                       <ConeIcon
                         color={c.isOtherClub ? 'gray' : 'red'}
@@ -2346,7 +2409,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         isActive={true}
                         className="shrink-0"
                       />
-                      <span className="truncate">{courtLabel}</span>
+                      <span className="truncate text-black dark:text-white">{courtLabel}</span>
                     </button>
                   );
                 })
@@ -2357,8 +2420,8 @@ export const GameListView: React.FC<GameListViewProps> = ({
           {(conflictOtherCourtPlayingIds.size > 0 || cleanQuery) && (
             <div className="flex flex-wrap items-center gap-1.5">
               {conflictOtherCourtPlayingIds.size > 0 && (
-                <div className="flex items-center gap-2 bg-orange-500/15 border border-orange-500/40 px-2.5 py-1 rounded-xl shrink-0">
-                  <span className="text-xs font-bold text-orange-300 whitespace-nowrap">
+                <div className="flex items-center gap-2 bg-orange-100/85 dark:bg-orange-500/15 border border-orange-400/70 dark:border-orange-500/40 px-2.5 py-1 rounded-xl shrink-0">
+                  <span className="text-xs font-bold text-orange-800 dark:text-orange-300 whitespace-nowrap">
                     타 코트 중복 선수 표시 중
                   </span>
                   <button
@@ -2371,7 +2434,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                       onClearConflictHighlight?.();
                     }}
                     title="코트 투입 취소 및 주황색 선수 표시 해제"
-                    className="px-2.5 py-1 text-xs font-extrabold rounded-lg bg-orange-500 hover:bg-orange-400 active:scale-95 text-slate-950 border border-orange-300 shadow-[0_0_10px_rgba(249,115,22,0.4)] transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                    className="px-2.5 py-1 text-xs font-extrabold rounded-lg bg-orange-500 hover:bg-orange-600 dark:bg-orange-500 dark:hover:bg-orange-400 active:scale-95 text-white dark:text-slate-950 border border-orange-600/30 dark:border-orange-300 shadow-[0_0_8px_rgba(249,115,22,0.28)] dark:shadow-[0_0_10px_rgba(249,115,22,0.4)] transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap"
                   >
                     <X className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>투입취소</span>
@@ -2380,8 +2443,8 @@ export const GameListView: React.FC<GameListViewProps> = ({
               )}
 
               {cleanQuery && (
-                <div className="flex items-center gap-1.5 text-xs text-amber-300 font-semibold bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-lg shrink-0">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
+                <div className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300 font-semibold bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-lg shrink-0">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 animate-pulse" />
                   <span>
                     '{playerSearchQuery}' 대기열 일치: {matchedQueuedPlayerCount}명
                   </span>
@@ -2392,9 +2455,9 @@ export const GameListView: React.FC<GameListViewProps> = ({
         </div>
 
         {queuedMatches.length === 0 ? (
-          <div className="p-8 text-center rounded-2xl border border-dashed border-slate-800 bg-slate-900/30">
-            <Clock className="w-7 h-7 text-slate-600 mx-auto mb-2" />
-            <div className="text-sm font-semibold text-slate-400">
+          <div className="p-8 text-center rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/30 dark:bg-slate-900/30">
+            <Layers className="w-8 h-8 text-slate-600 mx-auto mb-2" />
+            <div className="text-sm font-semibold text-slate-500 dark:text-slate-400">
               대기열에 경기가 없습니다
             </div>
             <div className="inline-flex flex-wrap items-center justify-center gap-2 mt-4">
@@ -2439,10 +2502,10 @@ export const GameListView: React.FC<GameListViewProps> = ({
               <button
                 data-keep-conflict-nav="true"
                 onClick={onGoToCourtsTab}
-                className="justify-center px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 hover:text-white font-bold text-xs rounded-xl border border-slate-700/80 transition-all cursor-pointer inline-flex items-center gap-1.5"
+                className="justify-center px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 active:scale-95 text-slate-800 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white font-bold text-xs rounded-xl border border-slate-300/80 dark:border-slate-700/80 transition-all cursor-pointer inline-flex items-center gap-1.5"
               >
                 <span>코트 현황으로 이동</span>
-                <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                <ExternalLink className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
               </button>
             </div>
           </div>
@@ -2487,19 +2550,15 @@ export const GameListView: React.FC<GameListViewProps> = ({
                 <div
                   key={match.id}
                   data-queued-match-id={match.id}
+                  data-dragging={isDragging ? 'true' : undefined}
                   ref={(el) => {
                     queuedMatchCardRefs.current[match.id] = el;
                   }}
-                  draggable={canDrag && !isSpecial && dragHandleActiveMatchId === match.id && !matchTouchDragActiveIdRef.current}
-                  onDragStart={(e) => handleMatchDragStart(e, match.id)}
-                  onDragOver={(e) => handleMatchDragOver(e, match.id)}
-                  onDrop={(e) => handleMatchDrop(e, match.id)}
-                  onDragEnd={handleMatchDragEnd}
                   onTouchStart={(e) => {
-                    if (!isSpecial) handleMatchTouchStart(e, match.id, false);
+                    if (!isSpecial) handleMatchTouchStart(e, match.id);
                   }}
                   onMouseDown={(e) => {
-                    if (!isSpecial) handleMatchMouseDown(e, match.id, false);
+                    if (!isSpecial) handleMatchMouseDown(e, match.id);
                   }}
                   onContextMenu={(e) => {
                     if (canDrag) {
@@ -2523,26 +2582,32 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   style={{ WebkitTouchCallout: 'none', userSelect: 'none' }}
                   className={`px-2.5 py-2 sm:p-3 rounded-xl border transition-all flex flex-nowrap items-center justify-between gap-1.5 sm:gap-2.5 select-none touch-manipulation ${
                     isSpecial && !isSpecialReady && activeAssignCourtNumber !== null
-                      ? 'cursor-not-allowed opacity-75 border-slate-700/80 bg-slate-900/70'
+                      ? 'cursor-not-allowed opacity-75 border-slate-300/80 dark:border-slate-700/80 bg-white/70 dark:bg-slate-900/70'
+                      : activeAssignCourtNumber !== null
+                      ? 'cursor-pointer'
+                      : !isSpecial && canDrag
+                      ? isDragging
+                        ? 'cursor-grabbing'
+                        : 'cursor-grab'
                       : 'cursor-pointer'
                   } ${
                     isSpecial && isSpecialReady
                       ? 'animate-rainbow-aurora-card'
                       : activeAssignCourtNumber !== null && (!isSpecial || isSpecialReady)
-                      ? 'border border-emerald-400/60 bg-emerald-500/10 shadow-[0_0_10px_rgba(16,185,129,0.2)] animate-pulse'
+                      ? 'border border-emerald-500/60 dark:border-emerald-400/60 bg-emerald-50/90 dark:bg-emerald-500/10 shadow-[0_0_8px_rgba(16,185,129,0.16)] dark:shadow-[0_0_10px_rgba(16,185,129,0.2)] animate-pulse'
                       : isDragging
-                      ? 'border-amber-400 ring-2 ring-amber-400 bg-amber-950/60 shadow-xl scale-[1.01] z-20'
+                      ? 'border-amber-400 dark:border-amber-400 ring-2 ring-amber-400/90 dark:ring-amber-400 bg-amber-100/70 dark:bg-amber-950/60 shadow-lg shadow-amber-200/60 dark:shadow-xl dark:shadow-amber-950/40 scale-[1.01] z-20'
                       : isDragOver
-                      ? 'border-amber-400 ring-2 ring-amber-400 bg-slate-900 shadow-xl scale-[1.01]'
+                      ? 'border-amber-400 ring-2 ring-amber-400/80 dark:ring-amber-400 bg-amber-50/80 dark:bg-slate-900 shadow-md dark:shadow-xl scale-[1.01]'
                       : matchHasSearchMatch
-                      ? 'border-amber-400/90 ring-1 ring-amber-400/60 bg-slate-900/95 shadow-[0_0_15px_rgba(251,191,36,0.15)]'
+                      ? 'border-amber-400/90 ring-1 ring-amber-400/60 bg-white/95 dark:bg-slate-900/95 shadow-[0_0_15px_rgba(251,191,36,0.15)]'
                       : isSpecial
-                      ? 'border-indigo-500/40 bg-slate-900/75 hover:border-indigo-400/60'
-                      : 'border-slate-800 bg-slate-900/80 hover:border-slate-700'
+                      ? 'border-indigo-500/40 bg-white/75 dark:bg-slate-900/75 hover:border-indigo-400/60'
+                      : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                   title={
                     isSpecial && !isSpecialReady
-                      ? '스페셜 게임 (모든 선수의 배정 순서에 맞게 차례가 되면 무지개 오로라 애니메이션이 켜지며 코트에 배정할 수 있습니다)'
+                      ? '스페셜 게임 (출전 차례가 되면 대기열 순서로 자동 이동하고 무지개 오로라 애니메이션이 켜집니다)'
                       : activeAssignCourtNumber !== null
                       ? `클릭(터치) 시 이 ${isSpecial ? '스페셜 ' : '대기 '}경기를 ${
                           courtList.find(
@@ -2550,39 +2615,69 @@ export const GameListView: React.FC<GameListViewProps> = ({
                           )?.label || formatCourtName(activeAssignCourtNumber)
                         }에 바로 배정합니다`
                       : isSpecial
-                      ? '스페셜 게임 투입 가능! (n코트 버튼을 눌러 코트에 배정하세요)'
-                      : '터치하거나 길게 드래그하여 순서 변경'
+                      ? `스페셜 게임 대기 ${idx + 1}번 · 출전 차례 도착! (n코트 버튼을 눌러 코트에 배정하세요)`
+                      : '길게 터치하거나 드래그하여 대기 경기 순서 변경'
                   }
                 >
-                  {/* Left: Drag Handle or Special Badge */}
+                  {/* Left: Order Number (수정 가능 & 드래그 지원) or Special Badge */}
                   <div className="flex items-center gap-1 shrink-0">
                     {isSpecial ? (
-                      <span className="p-1 sm:p-1.5 -ml-1 flex items-center justify-center shrink-0">
-                        <Sparkles
-                          className={`w-4 h-4 shrink-0 ${
-                            isSpecialReady ? 'text-amber-300 animate-spin' : 'text-indigo-400'
-                          }`}
-                        />
-                      </span>
-                    ) : (
-                      canDrag && (
-                        <div
-                          title="길게 터치하거나 드래그하여 대기 경기 순서 변경"
-                          onTouchStart={(e) => {
-                            e.stopPropagation();
-                            handleMatchTouchStart(e, match.id, true);
-                          }}
-                          onMouseDown={(e) => {
-                            e.stopPropagation();
-                            handleMatchMouseDown(e, match.id, true);
-                          }}
-                          onMouseUp={() => setDragHandleActiveMatchId(null)}
-                          style={{ touchAction: 'none', WebkitTouchCallout: 'none', userSelect: 'none' }}
-                          className="cursor-grab active:cursor-grabbing p-1 sm:p-1.5 -ml-1 text-slate-500 hover:text-amber-400 active:text-amber-300 transition-colors shrink-0"
+                      isSpecialReady ? (
+                        <span
+                          className="min-w-7 h-6 -ml-1 px-1 flex items-center justify-center gap-0.5 text-xs font-mono font-black text-amber-900 dark:text-amber-200 shrink-0"
+                          title={`스페셜 게임 대기 ${idx + 1}번 (출전 차례 도착)`}
                         >
-                          <GripVertical className="w-4 h-4" />
-                        </div>
+                          <Sparkles className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 animate-spin shrink-0" />
+                          <span>{idx + 1}</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="p-1 sm:p-1.5 -ml-1 flex items-center justify-center shrink-0"
+                          title="스페셜 게임 (출전 차례 대기 중)"
+                        >
+                          <Sparkles className="w-4 h-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                        </span>
                       )
+                    ) : editingMatchRankId === match.id ? (
+                      <input
+                        ref={editMatchRankInputRef}
+                        type="text"
+                        inputMode="numeric"
+                        value={tempMatchRankValue}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setTempMatchRankValue(e.target.value.replace(/[^0-9]/g, ''))}
+                        onBlur={() => handleCommitMatchRankChange(match.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleCommitMatchRankChange(match.id);
+                          }
+                          if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            setEditingMatchRankId(null);
+                          }
+                        }}
+                        className="w-8 sm:w-9 -ml-1 text-center text-xs font-mono font-bold bg-slate-100 dark:bg-slate-950 border border-amber-400 rounded px-1 py-0.5 text-amber-700 dark:text-amber-300 focus:outline-none shrink-0"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        data-match-rank-btn="true"
+                        onClick={(e) => {
+                          if (activeAssignCourtNumber !== null) return;
+                          e.stopPropagation();
+                          soundEffects.playRacketHit();
+                          handleStartEditMatchRank(match.id, idx + 1);
+                        }}
+                        title={`대기 순서 번호 변경 (현재 ${idx + 1}번 / 클릭하여 번호 수정 또는 길게 터치·드래그하여 순서 변경)`}
+                        className={`w-7 h-6 -ml-1 flex items-center justify-center text-xs font-mono font-bold border border-transparent rounded transition-all shrink-0 cursor-pointer ${
+                          draggedMatchId
+                            ? 'text-slate-500 dark:text-slate-400 bg-transparent border-transparent'
+                            : 'text-slate-500 dark:text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-500/10 hover:border-amber-500/40'
+                        }`}
+                      >
+                        {idx + 1}
+                      </button>
                     )}
                   </div>
 
@@ -2611,7 +2706,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         onDeleteQueuedMatch(match.id);
                       }}
                       title="이 대기 경기 삭제"
-                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-slate-800 transition-colors cursor-pointer min-h-[32px] min-w-[32px] flex items-center justify-center shrink-0"
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer min-h-[32px] min-w-[32px] flex items-center justify-center shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -2619,26 +2714,63 @@ export const GameListView: React.FC<GameListViewProps> = ({
                 </div>
               );
             })}
+
+            {/* 대기열 제일 하단 오른쪽: 대기열 전체 비우기 버튼 (대기열이 있을 때만 표시, 스페셜 대기 게임은 삭제 제외) */}
+            <div className="flex items-center justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const hasNormalQueued = queuedMatches.some((m) => !m.isSpecialMatch);
+                  if (!hasNormalQueued) {
+                    soundEffects.playScorePoint();
+                    setWarningAlertModal({
+                      title: '스페셜 대기 게임 보호',
+                      message:
+                        '스페셜 게임은 전체 비우기로 삭제되지 않습니다.\n개별 삭제 버튼을 이용해 주세요.',
+                    });
+                    return;
+                  }
+                  soundEffects.playRacketHit();
+                  setEditingMatchRankId(null);
+                  setLocalConflictTargetCourts((prev) => {
+                    const specialIds = new Set(
+                      queuedMatches.filter((m) => Boolean(m.isSpecialMatch)).map((m) => m.id)
+                    );
+                    const next: Record<string, number> = {};
+                    Object.entries(prev).forEach(([id, cNum]) => {
+                      if (specialIds.has(id)) next[id] = cNum;
+                    });
+                    return next;
+                  });
+                  onClearAllQueue();
+                }}
+                title="일반 대기열 전체 비우기 (스페셜 대기 게임은 삭제되지 않습니다)"
+                className="px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-rose-700 dark:text-rose-300 hover:text-slate-900 dark:hover:text-white bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/30 cursor-pointer active:scale-95"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span>대기열 전체 비우기</span>
+              </button>
+            </div>
           </div>
         )}
       </div>
 
       {/* 2. Participants Section (참가자 명단: 모든 참가 선수 표시 및 1명 이상 선택 시 대기열 생성) */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/60 p-4 space-y-3">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400">
-              <Users className="w-3.5 h-3.5" />
+            <div className="w-7 h-7 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
+              <User className="w-3.5 h-3.5" />
             </div>
             <div>
-              <div className="text-sm font-bold text-white flex items-center gap-2">
+              <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <span>참가자 명단</span>
-                <span className="text-xs font-mono tabular-nums text-emerald-400 font-semibold px-1.5 py-0.2 rounded bg-emerald-400/10">
+                <span className="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold px-1.5 py-0.2 rounded bg-emerald-400/10">
                   {(allPlayers && allPlayers.length > 0 ? allPlayers : restingPlayers).filter((p) => !p.attendancePending).length}명
                 </span>
               </div>
-              <div className="text-[11px] text-slate-400">
-                선수를 <strong className="text-emerald-400 font-semibold underline decoration-dotted">길게 누르면(터치)</strong> 휴식/레슨/마지막판/퇴장 선택
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                선수를 <strong className="text-emerald-600 dark:text-emerald-400 font-semibold underline decoration-dotted">길게 누르면(터치)</strong> 휴식/레슨/마지막판/퇴장 선택
               </div>
             </div>
           </div>
@@ -2646,22 +2778,22 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
         {/* Selected Participants Generation Action Bar (1명 이상 선택 시 대기열 생성) */}
         {selectedParticipantIds.length > 0 && (
-          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 flex flex-col gap-2.5 animate-fadeIn shadow-md">
+          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-800 dark:text-emerald-200 flex flex-col gap-2.5 animate-fadeIn shadow-md">
             <div className="flex items-center gap-2.5 text-xs">
-              <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-300 font-bold shrink-0">
+              <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-700 dark:text-emerald-300 font-bold shrink-0">
                 {selectedParticipantIds.length}
               </div>
               <div>
-                <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
+                <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
                   <span>선택된 선수:</span>
-                  <span className="text-emerald-300 font-bold">
+                  <span className="text-emerald-700 dark:text-emerald-300 font-bold">
                     {selectedParticipantIds
                       .map((id) => getPlayer(id)?.name)
                       .filter(Boolean)
                       .join(', ')}
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-300 mt-0.5">
+                <div className="text-[11px] text-slate-700 dark:text-slate-300 mt-0.5">
                   선택한 선수의 다음 경기 대기열이 즉시 생성됩니다.
                 </div>
               </div>
@@ -2686,14 +2818,33 @@ export const GameListView: React.FC<GameListViewProps> = ({
                 <button
                   type="button"
                   data-participant-generate-btn="true"
+                  data-locked-special-game={!isLoggedIn ? 'true' : undefined}
+                  aria-disabled={!isLoggedIn}
                   onClick={() => {
-                    soundEffects.playWhistle();
-                    onGenerateSpecialGameWithSelected?.(selectedParticipantIds);
-                    setSelectedParticipantIds([]);
+                    if (!isLoggedIn) {
+                      if (onRequireLoginAlert) {
+                        onRequireLoginAlert();
+                      } else {
+                        soundEffects.playScorePoint();
+                      }
+                      return;
+                    }
+                    const created = onGenerateSpecialGameWithSelected?.(selectedParticipantIds);
+                    if (created !== false) {
+                      setSelectedParticipantIds([]);
+                    }
                   }}
-                  className="w-full h-7 px-3.5 py-1 text-xs font-bold rounded-lg shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap active:scale-98 animate-rainbow-aurora-btn"
+                  className={`w-full h-7 px-3.5 py-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap active:scale-98 ${
+                    !isLoggedIn
+                      ? 'bg-slate-200/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-400/60 shadow-sm'
+                      : 'shadow-md animate-rainbow-aurora-btn'
+                  }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  {!isLoggedIn ? (
+                    <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  )}
                   <span>선택한 4명으로 스페셜 게임 생성</span>
                 </button>
               )}
@@ -2707,7 +2858,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
           );
           if (participantList.length === 0) {
             return (
-              <div className="p-4 rounded-xl border border-slate-800 bg-slate-900/40 text-center text-xs text-slate-400">
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/40 dark:bg-slate-900/40 text-center text-xs text-slate-500 dark:text-slate-400">
                 참가자 명단 메뉴에서 선수를 등록해주세요.
               </div>
             );
@@ -2947,26 +3098,26 @@ export const GameListView: React.FC<GameListViewProps> = ({
                     onClick={handleCardClick}
                     className={`p-2.5 rounded-lg transition-all cursor-pointer relative group select-none touch-manipulation ${
                       isSelectedForSwap
-                        ? 'bg-orange-500/25 border-2 border-orange-400 ring-1 ring-orange-400/50 shadow-[0_0_12px_rgba(249,115,22,0.45)] animate-pulse z-10'
+                        ? 'bg-orange-100/90 dark:bg-orange-500/25 border-2 border-orange-500 dark:border-orange-400 ring-1 ring-orange-400/50 shadow-[0_0_10px_rgba(249,115,22,0.28)] dark:shadow-[0_0_12px_rgba(249,115,22,0.45)] animate-pulse z-10'
                         : isSelectedInList
-                        ? 'bg-amber-500/25 border-2 border-amber-400 ring-1 ring-amber-400/60 shadow-[0_0_12px_rgba(251,191,36,0.45)] animate-pulse z-10'
+                        ? 'bg-amber-100/90 dark:bg-amber-500/25 border-2 border-amber-500 dark:border-amber-400 ring-1 ring-amber-400/60 shadow-[0_0_10px_rgba(245,158,11,0.28)] dark:shadow-[0_0_12px_rgba(251,191,36,0.45)] animate-pulse z-10'
                         : isSameCourt
-                        ? 'bg-orange-500/20 border-2 border-transparent shadow-[0_0_10px_rgba(249,115,22,0.3)] animate-pulse z-10'
+                        ? 'bg-orange-100/75 dark:bg-orange-500/20 border-2 border-transparent shadow-[0_0_8px_rgba(249,115,22,0.2)] dark:shadow-[0_0_10px_rgba(249,115,22,0.35)] animate-pulse z-10'
                         : isConflictDuplicate
-                        ? 'bg-orange-950/70 border-2 border-orange-500 ring-2 ring-orange-400/90 shadow-[0_0_12px_rgba(249,115,22,0.55)] animate-pulse z-10'
+                        ? 'bg-orange-100/95 dark:bg-orange-950/70 border-2 border-orange-500 ring-2 ring-orange-400/75 dark:ring-orange-400/90 shadow-[0_0_10px_rgba(249,115,22,0.32)] dark:shadow-[0_0_12px_rgba(249,115,22,0.55)] animate-pulse z-10'
                         : isConflictOtherCourtPlaying
-                        ? 'bg-orange-500/20 border-2 border-transparent shadow-[0_0_10px_rgba(249,115,22,0.3)] animate-pulse z-10'
+                        ? 'bg-orange-100/70 dark:bg-orange-500/20 border-2 border-transparent shadow-[0_0_8px_rgba(249,115,22,0.2)] dark:shadow-[0_0_10px_rgba(249,115,22,0.35)] animate-pulse z-10'
                         : isEligibleTarget
-                        ? 'bg-slate-950/70 border border-slate-700/80 hover:border-amber-400/60 hover:bg-slate-900 shadow-sm'
+                        ? 'bg-slate-100/70 dark:bg-slate-950/70 border border-slate-300/80 dark:border-slate-700/80 hover:border-amber-400/60 hover:bg-slate-100 dark:hover:bg-slate-900 shadow-sm'
                         : player.specialStatus === 'resting'
-                        ? 'bg-amber-950/20 border border-amber-500/40 hover:border-amber-400/70'
+                        ? 'bg-amber-100/65 dark:bg-amber-950/20 border border-amber-400/70 dark:border-amber-500/40 hover:border-amber-500 dark:hover:border-amber-400/70'
                         : player.specialStatus === 'lesson'
-                        ? 'bg-indigo-950/20 border border-indigo-500/40 hover:border-indigo-400/70'
+                        ? 'bg-indigo-100/65 dark:bg-indigo-950/20 border border-indigo-400/70 dark:border-indigo-500/40 hover:border-indigo-500 dark:hover:border-indigo-400/70'
                         : isLastMatchDone
-                        ? 'bg-slate-900/80 border border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
+                        ? 'bg-white/80 dark:bg-slate-900/80 border border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
                         : isLastMatchActive
-                        ? 'bg-rose-950/20 border border-rose-500/40 hover:border-rose-400/70'
-                        : 'bg-slate-950/60 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700'
+                        ? 'bg-rose-100/65 dark:bg-rose-950/20 border border-rose-400/70 dark:border-rose-500/40 hover:border-rose-500 dark:hover:border-rose-400/70'
+                        : 'bg-slate-100/60 dark:bg-slate-950/60 hover:bg-slate-200/80 dark:hover:bg-slate-800/80 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                     title={
                       isSelectedForSwap
@@ -2997,10 +3148,10 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         <span
                           className={`text-xs font-bold truncate ${
                             isLastMatchDone
-                              ? 'text-slate-300'
+                              ? 'text-slate-700 dark:text-slate-300'
                               : player.gender === 'M'
-                              ? 'text-blue-400'
-                              : 'text-pink-400'
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : 'text-pink-600 dark:text-pink-400'
                           }`}
                         >
                           {player.name}
@@ -3009,7 +3160,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         {player.specialStatus === 'resting' && (
                           <span
                             title="휴식중 (클릭 시 해제)"
-                            className="px-1 py-0.2 rounded bg-amber-500/25 text-amber-300 border border-amber-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
+                            className="px-1 py-0.2 rounded bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
                           >
                             <Coffee className="w-2.5 h-2.5" />
                             <span>휴식중</span>
@@ -3018,7 +3169,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         {player.specialStatus === 'lesson' && (
                           <span
                             title="레슨중 (클릭 시 해제)"
-                            className="px-1 py-0.2 rounded bg-indigo-500/25 text-indigo-300 border border-indigo-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
+                            className="px-1 py-0.2 rounded bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 border border-indigo-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
                           >
                             <GraduationCap className="w-2.5 h-2.5" />
                             <span>레슨중</span>
@@ -3027,7 +3178,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         {isLastMatchActive && (
                           <span
                             title="마지막판! (클릭 시 해제)"
-                            className="px-1 py-0.2 rounded bg-rose-500/25 text-rose-300 border border-rose-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
+                            className="px-1 py-0.2 rounded bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-400/60 animate-pulse flex items-center gap-0.5 text-[9px] font-bold shrink-0"
                           >
                             <Flag className="w-2.5 h-2.5" />
                             <span>막판!</span>
@@ -3036,18 +3187,18 @@ export const GameListView: React.FC<GameListViewProps> = ({
                         {isLastMatchDone && (
                           <span
                             title="퇴장(마지막판 완료 - 클릭 시 해제)"
-                            className="px-1 py-0.2 rounded bg-slate-800/90 text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] flex items-center gap-0.5 text-[9px] font-bold shrink-0"
+                            className="px-1 py-0.2 rounded bg-slate-100/90 dark:bg-slate-800/90 text-slate-800 dark:text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] flex items-center gap-0.5 text-[9px] font-bold shrink-0"
                           >
-                            <DoorOpen className="w-2.5 h-2.5 text-slate-200" />
+                            <DoorOpen className="w-2.5 h-2.5 text-slate-800 dark:text-slate-200" />
                             <span>퇴장!</span>
                           </span>
                         )}
                         {isPlayingInCourt ? (
-                          <span className="text-[9px] text-emerald-300 font-semibold shrink-0">
+                          <span className="text-[9px] text-emerald-700 dark:text-emerald-300 font-semibold shrink-0">
                             코트
                           </span>
                         ) : isQueued ? (
-                          <span className="text-[9px] text-amber-300 font-semibold shrink-0">
+                          <span className="text-[9px] text-amber-700 dark:text-amber-300 font-semibold shrink-0">
                             대기 {queuedCount}
                           </span>
                         ) : null}
@@ -3060,30 +3211,35 @@ export const GameListView: React.FC<GameListViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-300 font-mono tabular-nums">
-                      <span className="font-medium text-slate-300 whitespace-nowrap">
+                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                      <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         배정 {assignedCount} / 진행 {progressCount}
                       </span>
                       {isSameCourt ? (
-                        <span className="text-orange-300 font-semibold flex items-center gap-0.5 font-sans">
+                        <span className="text-orange-700 dark:text-orange-300 font-semibold flex items-center gap-0.5 font-sans">
                           같은배정
                         </span>
                       ) : isConflictDuplicate ? (
-                        <span className="text-orange-300 font-semibold flex items-center gap-0.5 font-sans">
+                        <span className="text-orange-800 dark:text-orange-300 font-extrabold flex items-center gap-0.5 font-sans">
                           중복배정
                         </span>
                       ) : isConflictOtherCourtPlaying ? (
-                        <span className="text-orange-300 font-semibold flex items-center gap-0.5 font-sans">
+                        <span className="text-orange-700 dark:text-orange-300 font-semibold flex items-center gap-0.5 font-sans">
                           운동중
                         </span>
                       ) : isEligibleTarget ? (
-                        <span className="text-slate-400 group-hover:text-amber-400 font-medium flex items-center gap-0.5 transition-colors">
+                        <span className="text-slate-500 dark:text-slate-400 group-hover:text-amber-400 font-medium flex items-center gap-0.5 transition-colors">
                           <ArrowLeftRight className="w-2.5 h-2.5" />
                           교체
                         </span>
                       ) : !isPlayingInCourt ? (
                         <span className="text-rose-500 font-bold font-mono tabular-nums">
-                          {getPlayerWaitingMinutes(player, completedMatches, now)}분
+                          {getPlayerWaitingMinutes(
+                            player,
+                            completedMatches,
+                            effectiveWaitingNow,
+                            effectivePauseIntervals
+                          )}분
                         </span>
                       ) : null}
                     </div>
@@ -3096,16 +3252,16 @@ export const GameListView: React.FC<GameListViewProps> = ({
       </div>
 
       {/* 3. Currently Active Court Matches (No VS, No Score, clean participants list) */}
-      <div className="space-y-3 pt-4 border-t border-slate-800/80">
+      <div className="space-y-3 pt-4 border-t border-slate-200/80 dark:border-slate-800/80">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-slate-200 flex items-center gap-2">
-            <Play className="w-4 h-4 text-emerald-400" />
+          <h2 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
+            <Play className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             <span>코트 현황</span>
           </h2>
           <button
             data-keep-conflict-nav="true"
             onClick={onGoToCourtsTab}
-            className="text-xs text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-1 cursor-pointer"
+            className="text-xs text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 font-semibold flex items-center gap-1 cursor-pointer"
           >
             <span>코트 현황으로 이동</span>
             <ExternalLink className="w-3 h-3" />
@@ -3113,7 +3269,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
         </div>
 
         {activeMatches.length === 0 ? (
-          <div className="p-4 rounded-xl border border-slate-800 bg-slate-900/40 text-xs text-slate-400 text-center">
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/40 dark:bg-slate-900/40 text-xs text-slate-500 dark:text-slate-400 text-center">
             현재 코트에서 진행 중인 경기가 없습니다.
           </div>
         ) : (
@@ -3140,11 +3296,11 @@ export const GameListView: React.FC<GameListViewProps> = ({
               return (
                 <div
                   key={m.id}
-                  className="p-2.5 sm:p-3.5 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-row items-center justify-between gap-2 sm:gap-3"
+                  className="p-2.5 sm:p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/60 flex flex-row items-center justify-between gap-2 sm:gap-3"
                 >
                   <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                     <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    <span className="text-xs sm:text-sm font-bold text-white whitespace-nowrap">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap">
                       {activeCourtLabel}
                     </span>
                   </div>
@@ -3166,240 +3322,50 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
       {/* FAN-SHAPED (부채꼴) RADIAL MENU MODAL for Participant List (휴식 / 레슨 / 마지막판 / 퇴장) */}
       {radialMenuPlayer && radialMenuPos && (
-        <div data-court-modal="true" className="fixed inset-0 z-50 flex items-center justify-center">
-          {/* Backdrop */}
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-[2px] transition-opacity animate-fadeIn cursor-pointer"
-            onClick={() => setRadialMenuPlayer(null)}
-          />
-
-          {/* Fan Arc Menu Container positioned relative to the long-pressed card */}
-          {(() => {
-            const menuHeight = 190;
-            const isNearTop = radialMenuPos.y < menuHeight + 20;
-            const topPos = isNearTop
-              ? Math.min(window.innerHeight - menuHeight - 10, radialMenuPos.y + 60)
-              : radialMenuPos.y - 10;
-            const transformStyle = isNearTop
-              ? 'translate(-50%, 0)'
-              : 'translate(-50%, -100%)';
-
-            return (
-              <div
-                className="fixed z-50 pointer-events-auto flex flex-col items-center select-none animate-in fade-in zoom-in-95 duration-150"
-                style={{
-                  left: Math.max(168, Math.min(window.innerWidth - 168, radialMenuPos.x)),
-                  top: topPos,
-                  transform: transformStyle,
-                }}
-              >
-                {/* 320x160 True Geometric Semicircle (부채꼴 반원) Container: 휴식 / 레슨 / 마지막판 / 퇴장 */}
-                <div className="relative w-[320px] h-[160px] flex items-center justify-center">
-                  {/* Clean SVG Semicircle Background */}
-                  <svg
-                    viewBox="0 0 320 160"
-                    className="absolute inset-0 w-[320px] h-[160px] pointer-events-none drop-shadow-[0_16px_36px_rgba(0,0,0,0.85)]"
-                  >
-                    <defs>
-                      <radialGradient id="gameListFanSemicircleBg" cx="50%" cy="100%" r="100%">
-                        <stop offset="0%" stopColor="#1e293b" stopOpacity="0.98" />
-                        <stop offset="55%" stopColor="#0f172a" stopOpacity="0.98" />
-                        <stop offset="100%" stopColor="#020617" stopOpacity="0.99" />
-                      </radialGradient>
-                    </defs>
-
-                    {/* Semicircle Solid Sector: Center (160, 156), Radius 152 */}
-                    <path
-                      d="M 8 156 A 152 152 0 0 1 312 156 Z"
-                      fill="url(#gameListFanSemicircleBg)"
-                      stroke="rgba(51, 65, 85, 0.7)"
-                      strokeWidth="1.5"
-                    />
-                  </svg>
-
-                  {/* 1. 휴식 (Break) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '52px', top: '94px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'resting');
-                        setSelectedParticipantIds((prev) =>
-                          prev.filter((id) => id !== radialMenuPlayer.id)
-                        );
-                        if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
-                          setSwapSelection(null);
-                        }
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform -rotate-18 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-amber-400 via-amber-500 to-amber-600 border-2 border-amber-200 text-slate-950 flex items-center justify-center shadow-xl shadow-amber-500/40 group-hover/btn:ring-4 group-hover/btn:ring-amber-400/50 ${
-                          radialMenuPlayer.specialStatus === 'resting' ? 'ring-4 ring-amber-300 animate-pulse' : ''
-                        }`}
-                      >
-                        <Coffee className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-amber-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-amber-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'resting' ? '휴식 해제' : '휴식'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 2. 레슨 (Lesson) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '122px', top: '48px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'lesson');
-                        setSelectedParticipantIds((prev) =>
-                          prev.filter((id) => id !== radialMenuPlayer.id)
-                        );
-                        if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
-                          setSwapSelection(null);
-                        }
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform -rotate-6 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-indigo-500 via-indigo-600 to-purple-600 border-2 border-indigo-200 text-white flex items-center justify-center shadow-xl shadow-indigo-500/40 group-hover/btn:ring-4 group-hover/btn:ring-indigo-400/50 ${
-                          radialMenuPlayer.specialStatus === 'lesson' ? 'ring-4 ring-indigo-300 animate-pulse' : ''
-                        }`}
-                      >
-                        <GraduationCap className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-indigo-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-indigo-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'lesson' ? '레슨 해제' : '레슨'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 3. 마지막판 (Last Match / 막판) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '198px', top: '48px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'last_match');
-                        const isAlreadyAssigned =
-                          activeMatches.some(
-                            (m) =>
-                              m.teamA.player1Id === radialMenuPlayer.id ||
-                              m.teamA.player2Id === radialMenuPlayer.id ||
-                              m.teamB.player1Id === radialMenuPlayer.id ||
-                              m.teamB.player2Id === radialMenuPlayer.id
-                          ) ||
-                          queuedMatches.some(
-                            (m) =>
-                              m.teamA.player1Id === radialMenuPlayer.id ||
-                              m.teamA.player2Id === radialMenuPlayer.id ||
-                              m.teamB.player1Id === radialMenuPlayer.id ||
-                              m.teamB.player2Id === radialMenuPlayer.id
-                          );
-                        if (isAlreadyAssigned) {
-                          setSelectedParticipantIds((prev) =>
-                            prev.filter((id) => id !== radialMenuPlayer.id)
-                          );
-                          if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
-                            setSwapSelection(null);
-                          }
-                        }
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform rotate-6 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-rose-500 via-rose-600 to-red-600 border-2 border-rose-200 text-white flex items-center justify-center shadow-xl shadow-rose-500/50 group-hover/btn:ring-4 group-hover/btn:ring-rose-400/50 animate-pulse ${
-                          radialMenuPlayer.specialStatus === 'last_match' && !isPlayerLastMatchCompleted(radialMenuPlayer)
-                            ? 'ring-4 ring-rose-300'
-                            : ''
-                        }`}
-                      >
-                        <Flag className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-rose-300 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-rose-400/50 whitespace-nowrap">
-                        {radialMenuPlayer.specialStatus === 'last_match' && !isPlayerLastMatchCompleted(radialMenuPlayer)
-                          ? '막판 해제'
-                          : '마지막판'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* 4. 퇴장 (Exit / 퇴장!) */}
-                  <div
-                    className="absolute z-10 flex flex-col items-center"
-                    style={{ left: '268px', top: '94px', transform: 'translate(-50%, -50%)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSetPlayerSpecialStatus?.(radialMenuPlayer.id, 'exited');
-                        setSelectedParticipantIds((prev) =>
-                          prev.filter((id) => id !== radialMenuPlayer.id)
-                        );
-                        if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
-                          setSwapSelection(null);
-                        }
-                        soundEffects.playWhistle();
-                        setRadialMenuPlayer(null);
-                      }}
-                      className="flex flex-col items-center gap-1 group/btn cursor-pointer transition-all transform rotate-18 hover:scale-110 active:scale-95"
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-full bg-gradient-to-br from-slate-500 via-slate-600 to-slate-800 border-2 border-slate-300 text-slate-100 flex items-center justify-center shadow-[0_0_16px_rgba(148,163,184,0.55)] group-hover/btn:ring-4 group-hover/btn:ring-slate-300/50 ${
-                          isPlayerLastMatchCompleted(radialMenuPlayer) ? 'ring-4 ring-slate-200' : ''
-                        }`}
-                      >
-                        <DoorOpen className="w-5 h-5 stroke-[2.5]" />
-                      </div>
-                      <span className="text-[11px] font-black text-slate-200 drop-shadow-md bg-slate-950/95 px-2 py-0.5 rounded-full border border-slate-400/70 whitespace-nowrap shadow-[0_0_8px_rgba(148,163,184,0.35)]">
-                        {isPlayerLastMatchCompleted(radialMenuPlayer) ? '퇴장 해제' : '퇴장'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Base Anchor: Player Name Badge & Close Button */}
-                <div className="relative z-20 -mt-2 flex items-center gap-1.5">
-                  <div className="px-3.5 py-1 rounded-full bg-slate-900/95 border border-slate-700/80 text-xs font-bold text-slate-200 shadow-xl flex items-center gap-1.5 whitespace-nowrap">
-                    <span className={radialMenuPlayer.gender === 'M' ? 'text-blue-400 font-extrabold' : 'text-pink-400 font-extrabold'}>
-                      {radialMenuPlayer.name}
-                    </span>
-                    <span className="text-slate-400 text-[11px] font-normal">선수</span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setRadialMenuPlayer(null);
-                    }}
-                    className="w-7 h-7 rounded-full bg-slate-800/95 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center border border-slate-700 shadow-md cursor-pointer transition-transform hover:scale-110 active:scale-95"
-                    title="닫기"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-        </div>
+        <PlayerRadialStatusMenu
+          player={radialMenuPlayer}
+          position={radialMenuPos}
+          isLocked={!isLoggedIn}
+          onLockedAction={onRequireLoginAlert}
+          onSelectStatus={(status) => {
+            onSetPlayerSpecialStatus?.(radialMenuPlayer.id, status);
+            if (status === 'last_match') {
+              const isAlreadyAssigned =
+                activeMatches.some(
+                  (m) =>
+                    m.teamA.player1Id === radialMenuPlayer.id ||
+                    m.teamA.player2Id === radialMenuPlayer.id ||
+                    m.teamB.player1Id === radialMenuPlayer.id ||
+                    m.teamB.player2Id === radialMenuPlayer.id
+                ) ||
+                queuedMatches.some(
+                  (m) =>
+                    m.teamA.player1Id === radialMenuPlayer.id ||
+                    m.teamA.player2Id === radialMenuPlayer.id ||
+                    m.teamB.player1Id === radialMenuPlayer.id ||
+                    m.teamB.player2Id === radialMenuPlayer.id
+                );
+              if (isAlreadyAssigned) {
+                setSelectedParticipantIds((prev) =>
+                  prev.filter((id) => id !== radialMenuPlayer.id)
+                );
+                if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
+                  setSwapSelection(null);
+                }
+              }
+            } else {
+              setSelectedParticipantIds((prev) =>
+                prev.filter((id) => id !== radialMenuPlayer.id)
+              );
+              if (swapSelection?.type === 'bench' && swapSelection.playerId === radialMenuPlayer.id) {
+                setSwapSelection(null);
+              }
+            }
+            soundEffects.playWhistle();
+            setRadialMenuPlayer(null);
+          }}
+          onClose={() => setRadialMenuPlayer(null)}
+        />
       )}
 
       {/* STATUS CANCEL CONFIRMATION MODAL for Participant List */}
@@ -3424,17 +3390,17 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
         return (
           <div data-court-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
-            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-800 p-5 shadow-2xl space-y-4">
+            <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
               <div className="flex items-center gap-3">
                 <div
                   className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
                     statusConfirmPlayer.specialStatus === 'resting'
-                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                      ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/40'
                       : statusConfirmPlayer.specialStatus === 'lesson'
-                      ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/40'
+                      ? 'bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border border-indigo-500/40'
                       : isLastDone
-                      ? 'bg-slate-800 text-slate-300 border border-slate-500 shadow-[0_0_10px_rgba(148,163,184,0.35)]'
-                      : 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-500 shadow-[0_0_10px_rgba(148,163,184,0.35)]'
+                      : 'bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/40'
                   }`}
                 >
                   {statusConfirmPlayer.specialStatus === 'resting' ? (
@@ -3442,13 +3408,13 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   ) : statusConfirmPlayer.specialStatus === 'lesson' ? (
                     <GraduationCap className="w-5 h-5" />
                   ) : isLastDone ? (
-                    <DoorOpen className="w-5 h-5 text-slate-200" />
+                    <DoorOpen className="w-5 h-5 text-slate-800 dark:text-slate-200" />
                   ) : (
                     <Flag className="w-5 h-5" />
                   )}
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                     {statusConfirmPlayer.specialStatus === 'resting'
                       ? '휴식 상태 해제'
                       : statusConfirmPlayer.specialStatus === 'lesson'
@@ -3457,14 +3423,14 @@ export const GameListView: React.FC<GameListViewProps> = ({
                       ? '퇴장 상태 해제'
                       : '마지막판 상태 해제'}
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
                     {statusConfirmPlayer.name} 선수 ({TIER_LABELS[statusConfirmPlayer.tier]?.short || statusConfirmPlayer.tier})
                   </p>
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-center">
-                <p className="text-sm font-black text-white">
+              <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center">
+                <p className="text-sm font-black text-slate-900 dark:text-white">
                   {statusConfirmPlayer.specialStatus === 'resting'
                     ? '휴식을 끝내겠습니까?'
                     : statusConfirmPlayer.specialStatus === 'lesson'
@@ -3473,7 +3439,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                     ? '퇴장 상태를 해제하겠습니까?'
                     : '마지막판 설정을 해제하겠습니까?'}
                 </p>
-                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
                   {statusConfirmPlayer.specialStatus === 'lesson'
                     ? '확인 시 일반 대기 상태로 복귀하며, 오프셋 페널티나 연속 경기 제한 없이 다음 게임에 최우선 배정됩니다.'
                     : '확인 시 일반 대기 상태로 복귀하여 다음 코트 및 대기열 배정이 정상적으로 가능해집니다.'}
@@ -3492,7 +3458,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                     );
                     setStatusConfirmPlayer(null);
                   }}
-                  className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 transition-colors cursor-pointer"
+                  className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer"
                 >
                   {selectedParticipantIds.includes(statusConfirmPlayer.id)
                     ? '대기열 생성 선택 해제하기'
@@ -3504,7 +3470,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setStatusConfirmPlayer(null)}
-                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   취소
                 </button>
@@ -3519,7 +3485,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                     statusConfirmPlayer.specialStatus === 'resting'
                       ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-amber-500/25'
                       : statusConfirmPlayer.specialStatus === 'lesson'
-                      ? 'bg-indigo-400 hover:bg-indigo-300 text-white shadow-indigo-500/25'
+                      ? 'bg-indigo-500 hover:bg-indigo-400 text-white shadow-indigo-500/25'
                       : isLastDone
                       ? 'bg-slate-600 hover:bg-slate-500 text-white shadow-slate-700/25'
                       : 'bg-rose-500 hover:bg-rose-400 text-white shadow-rose-500/25'

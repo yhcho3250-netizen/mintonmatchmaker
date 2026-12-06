@@ -1,0 +1,886 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Phase 3: Reusable Hardened Global Primitives
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEnvScope(scope) {
+      return scope is string && (scope == 'preview' || scope == 'production');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Zero-DB-read bootstrapped admin check (safe for allow list)
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'yh.cho3250@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    // Full admin check using trusted database document or verified bootstrap email
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function userParentExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isApprovedUserDoc(userId) {
+      return isAdmin() || (
+        userParentExists(userId) &&
+        (
+          !('approvalStatus' in get(/databases/$(database)/documents/users/$(userId)).data) ||
+          get(/databases/$(database)/documents/users/$(userId)).data.approvalStatus == 'approved'
+        )
+      );
+    }
+
+    // Bounded list helper (Pillar 5: Total Array Guarding)
+    function isBoundedMapList(listVal, maxLen) {
+      return listVal is list &&
+        listVal.size() <= maxLen &&
+        (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    // O(1) raster data-URL prefix check (blocks SVG/HTML/JS URI payloads without regex backtracking)
+    function isValidProfileImageDataUrl(val) {
+      return val is string &&
+        val.size() <= 320000 &&
+        (
+          val == '' ||
+          (val.size() >= 23 && (val[0:23] == 'data:image/jpeg;base64,' || val[0:23] == 'data:image/webp;base64,')) ||
+          (val.size() >= 22 && (val[0:22] == 'data:image/png;base64,' || val[0:22] == 'data:image/jpg;base64,' || val[0:22] == 'data:image/gif;base64,'))
+        );
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Pillar 2: Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'role',
+          'envScope',
+          'hasCloudData',
+          'meetupName',
+          'masterMemberCount',
+          'playerCount',
+          'courtCount',
+          'workoutDateCount',
+          'completedMatchCount',
+          'lastSyncedAt',
+          'profileUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'nickname',
+          'introMessage',
+          'role',
+          'approvalStatus',
+          'approvalReviewedAt',
+          'envScope',
+          'liveShareCode',
+          'hasCloudData',
+          'meetupName',
+          'masterMemberCount',
+          'playerCount',
+          'courtCount',
+          'workoutDateCount',
+          'completedMatchCount',
+          'lastSyncedAt',
+          'profileUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 80 &&
+        (!('nickname' in data) || (
+          data.nickname is string &&
+          data.nickname.size() >= 1 &&
+          data.nickname.size() <= 30
+        )) &&
+        (!('introMessage' in data) || (
+          data.introMessage is string &&
+          data.introMessage.size() <= 1000
+        )) &&
+        data.role is string &&
+        (data.role == 'user' || data.role == 'admin') &&
+        (!('approvalStatus' in data) || (
+          data.approvalStatus is string &&
+          (data.approvalStatus == 'pending' || data.approvalStatus == 'approved' || data.approvalStatus == 'rejected')
+        )) &&
+        (!('approvalReviewedAt' in data) || (
+          data.approvalReviewedAt is number &&
+          data.approvalReviewedAt >= 0
+        )) &&
+        isValidEnvScope(data.envScope) &&
+        (!('liveShareCode' in data) || (
+          data.liveShareCode is string &&
+          data.liveShareCode.size() <= 32 &&
+          data.liveShareCode.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        data.hasCloudData is bool &&
+        data.meetupName is string &&
+        data.meetupName.size() <= 120 &&
+        data.masterMemberCount is number && data.masterMemberCount >= 0 && data.masterMemberCount <= 10000 &&
+        data.playerCount is number && data.playerCount >= 0 && data.playerCount <= 1000 &&
+        data.courtCount is number && data.courtCount >= 0 && data.courtCount <= 100 &&
+        data.workoutDateCount is number && data.workoutDateCount >= 0 && data.workoutDateCount <= 5000 &&
+        data.completedMatchCount is number && data.completedMatchCount >= 0 && data.completedMatchCount <= 100000 &&
+        data.lastSyncedAt is number && data.lastSyncedAt >= 0 &&
+        data.profileUpdatedAt is number && data.profileUpdatedAt >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'profileImage', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') &&
+        (!('profileImage' in data) || isValidProfileImageDataUrl(data.profileImage)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserWorkspace(data, userId, envScope) {
+      return data.keys().hasAll([
+          'ownerId',
+          'envScope',
+          'version',
+          'clientId',
+          'meetupName',
+          'viewingWorkoutDate',
+          'options',
+          'fourAmState',
+          'uiFlags',
+          'players',
+          'courts',
+          'activeMatches',
+          'queuedMatches',
+          'roundHistory',
+          'archivedPlayers',
+          'todayLiveStash',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'envScope',
+          'version',
+          'clientId',
+          'meetupName',
+          'viewingWorkoutDate',
+          'options',
+          'fourAmState',
+          'uiFlags',
+          'players',
+          'courts',
+          'activeMatches',
+          'queuedMatches',
+          'roundHistory',
+          'archivedPlayers',
+          'todayLiveStash',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEnvScope(data.envScope) &&
+        data.envScope == envScope &&
+        data.version is number && data.version >= 0 &&
+        data.clientId is string && data.clientId.size() <= 128 &&
+        data.meetupName is string && data.meetupName.size() <= 120 &&
+        data.viewingWorkoutDate is string && data.viewingWorkoutDate.size() <= 32 &&
+        data.options is map && data.options.size() <= 50 &&
+        data.fourAmState is map && data.fourAmState.size() <= 20 &&
+        data.uiFlags is map && data.uiFlags.size() <= 20 &&
+        isBoundedMapList(data.players, 300) &&
+        isBoundedMapList(data.courts, 50) &&
+        isBoundedMapList(data.activeMatches, 50) &&
+        isBoundedMapList(data.queuedMatches, 100) &&
+        isBoundedMapList(data.roundHistory, 200) &&
+        data.archivedPlayers is map && data.archivedPlayers.size() <= 2000 &&
+        data.todayLiveStash is map && data.todayLiveStash.size() <= 30 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMasterMember(data, userId, memberId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'envScope',
+          'memberId',
+          'name',
+          'gender',
+          'tier',
+          'registeredAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'envScope',
+          'memberId',
+          'name',
+          'gender',
+          'tier',
+          'registeredAt',
+          'excludedMemberIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEnvScope(data.envScope) &&
+        isValidId(data.memberId) &&
+        data.memberId == memberId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.gender is string && (data.gender == 'M' || data.gender == 'F') &&
+        data.tier is string && (
+          data.tier == 'S' || data.tier == 'A' || data.tier == 'B' ||
+          data.tier == 'C' || data.tier == 'D' || data.tier == 'E' ||
+          data.tier == 'Beginner'
+        ) &&
+        data.registeredAt is number && data.registeredAt >= 0 &&
+        (!('excludedMemberIds' in data) || (
+          data.excludedMemberIds is list &&
+          data.excludedMemberIds.size() <= 50 &&
+          (data.excludedMemberIds.size() == 0 || isValidId(data.excludedMemberIds[0]))
+        )) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkoutRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'envScope',
+          'dateKey',
+          'meetupName',
+          'record',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'envScope',
+          'dateKey',
+          'meetupName',
+          'record',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEnvScope(data.envScope) &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.meetupName is string && data.meetupName.size() <= 120 &&
+        data.record is map && data.record.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBackupSlot(data, userId, backupId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'envScope',
+          'backupId',
+          'label',
+          'meetupName',
+          'fileName',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'envScope',
+          'backupId',
+          'label',
+          'meetupName',
+          'fileName',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        isValidEnvScope(data.envScope) &&
+        isValidId(data.backupId) &&
+        data.backupId == backupId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
+        data.meetupName is string && data.meetupName.size() <= 120 &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 160 &&
+        data.payload is map && data.payload.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiveBoard(data, shareCode) {
+      return data.keys().hasAll([
+          'ownerId',
+          'envScope',
+          'shareCode',
+          'hostDisplayName',
+          'meetupName',
+          'viewingWorkoutDate',
+          'courts',
+          'activeMatches',
+          'queuedMatches',
+          'players',
+          'archivedPlayers',
+          'roundHistory',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'envScope',
+          'shareCode',
+          'hostDisplayName',
+          'meetupName',
+          'viewingWorkoutDate',
+          'courts',
+          'activeMatches',
+          'queuedMatches',
+          'players',
+          'archivedPlayers',
+          'roundHistory',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidEnvScope(data.envScope) &&
+        data.shareCode is string &&
+        data.shareCode.size() >= 6 &&
+        data.shareCode.size() <= 32 &&
+        data.shareCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.shareCode == shareCode &&
+        data.hostDisplayName is string && data.hostDisplayName.size() <= 80 &&
+        data.meetupName is string && data.meetupName.size() <= 120 &&
+        data.viewingWorkoutDate is string && data.viewingWorkoutDate.size() <= 32 &&
+        isBoundedMapList(data.courts, 50) &&
+        isBoundedMapList(data.activeMatches, 50) &&
+        isBoundedMapList(data.queuedMatches, 100) &&
+        isBoundedMapList(data.players, 300) &&
+        data.archivedPlayers is map && data.archivedPlayers.size() <= 2000 &&
+        isBoundedMapList(data.roundHistory, 200) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminEntry(data, adminUid) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == adminUid &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // 1. Trusted Admin Registry
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isValidAdminEntry(incoming(), adminUid) &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(adminUid) && isAdmin();
+    }
+
+    // 2. Users (Non-PII Public Metadata + Summary Counts)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isBootstrapAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isVerifiedOwner(userId) &&
+            incoming().role == 'user' &&
+            'approvalStatus' in incoming() &&
+            incoming().approvalStatus == 'pending' &&
+            !('approvalReviewedAt' in incoming())
+          ) ||
+          isAdmin()
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().role == existing().role &&
+        incoming().envScope == existing().envScope &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Approved owner workspace summary update (displayName, nickname, and approvalStatus unchanged)
+          (
+            isVerifiedOwner(userId) &&
+            (!('approvalStatus' in existing()) || existing().approvalStatus == 'approved') &&
+            incoming().displayName == existing().displayName &&
+            (!('nickname' in existing()) ? !('nickname' in incoming()) : ('nickname' in incoming() && incoming().nickname == existing().nickname)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'liveShareCode',
+              'hasCloudData',
+              'meetupName',
+              'masterMemberCount',
+              'playerCount',
+              'courtCount',
+              'workoutDateCount',
+              'completedMatchCount',
+              'lastSyncedAt',
+              'profileUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          // Action: Approved owner updates nickname (displayName remains immutable)
+          (
+            isVerifiedOwner(userId) &&
+            (!('approvalStatus' in existing()) || existing().approvalStatus == 'approved') &&
+            incoming().displayName == existing().displayName &&
+            'nickname' in incoming() &&
+            incoming().nickname is string &&
+            incoming().nickname.size() >= 1 &&
+            incoming().nickname.size() <= 30 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'nickname',
+              'profileUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          // Action: Approved owner updates introduction (displayName and nickname remain immutable)
+          (
+            isVerifiedOwner(userId) &&
+            (!('approvalStatus' in existing()) || existing().approvalStatus == 'approved') &&
+            incoming().displayName == existing().displayName &&
+            'introMessage' in incoming() &&
+            incoming().introMessage is string &&
+            incoming().introMessage.size() <= 1000 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'introMessage',
+              'profileUpdatedAt',
+              'updatedAt'
+            ])
+          ) ||
+          // Action: Admin profile/metadata & approval management
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'nickname',
+              'introMessage',
+              'approvalStatus',
+              'approvalReviewedAt',
+              'liveShareCode',
+              'hasCloudData',
+              'meetupName',
+              'masterMemberCount',
+              'playerCount',
+              'courtCount',
+              'workoutDateCount',
+              'completedMatchCount',
+              'lastSyncedAt',
+              'profileUpdatedAt',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && (isVerifiedOwner(userId) || isAdmin());
+
+      // 2a. PII-Isolated Private Profile (/users/{userId}/private/profile)
+      match /private/{docId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          isValidUserPrivateProfile(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            (isVerifiedOwner(userId) && incoming().email == request.auth.token.email) ||
+            isAdmin()
+          ) &&
+          userParentExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          isValidUserPrivateProfile(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Owner updates profile image or synced email
+            (
+              isVerifiedOwner(userId) &&
+              incoming().email == request.auth.token.email &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'profileImage', 'updatedAt'])
+            ) ||
+            // Action: Admin clears/updates profile image
+            (
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['profileImage', 'updatedAt'])
+            )
+          ) &&
+          userParentExists(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      // 2b. Environment-Isolated Session Workspace (/users/{userId}/workspaces/{envScope})
+      match /workspaces/{envScope} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidEnvScope(envScope) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || isBootstrapAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidEnvScope(envScope) &&
+          isValidUserWorkspace(incoming(), userId, envScope) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isVerifiedOwner(userId) || isAdmin()) &&
+          isApprovedUserDoc(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidEnvScope(envScope) &&
+          isValidUserWorkspace(incoming(), userId, envScope) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().envScope == existing().envScope &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().version >= existing().version &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Owner or Admin syncs workspace session fields
+            (
+              (isVerifiedOwner(userId) || isAdmin()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'version',
+                'clientId',
+                'meetupName',
+                'viewingWorkoutDate',
+                'options',
+                'fourAmState',
+                'uiFlags',
+                'players',
+                'courts',
+                'activeMatches',
+                'queuedMatches',
+                'roundHistory',
+                'archivedPlayers',
+                'todayLiveStash',
+                'updatedAt'
+              ])
+            )
+          ) &&
+          isApprovedUserDoc(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidEnvScope(envScope) &&
+          (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      // 2c. Master Members Subcollection (/users/{userId}/masterMembers/{memberId})
+      match /masterMembers/{memberId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(memberId) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || isBootstrapAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(memberId) &&
+          isValidMasterMember(incoming(), userId, memberId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isVerifiedOwner(userId) || isAdmin()) &&
+          isApprovedUserDoc(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(memberId) &&
+          isValidMasterMember(incoming(), userId, memberId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().envScope == existing().envScope &&
+          incoming().memberId == existing().memberId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Owner or Admin edits member profile details
+            (
+              (isVerifiedOwner(userId) || isAdmin()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'gender',
+                'tier',
+                'registeredAt',
+                'excludedMemberIds',
+                'updatedAt'
+              ])
+            )
+          ) &&
+          isApprovedUserDoc(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(memberId) &&
+          (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      // 2d. Workout Records Subcollection (/users/{userId}/workoutRecords/{recordId})
+      match /workoutRecords/{recordId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || isBootstrapAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isValidWorkoutRecord(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isVerifiedOwner(userId) || isAdmin()) &&
+          isApprovedUserDoc(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          isValidWorkoutRecord(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().envScope == existing().envScope &&
+          incoming().dateKey == existing().dateKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Owner or Admin updates daily workout record snapshot
+            (
+              (isVerifiedOwner(userId) || isAdmin()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'meetupName',
+                'record',
+                'updatedAt'
+              ])
+            )
+          ) &&
+          isApprovedUserDoc(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(recordId) &&
+          (isVerifiedOwner(userId) || isAdmin());
+      }
+
+      // 2e. User Cloud Backup Slots (/users/{userId}/backups/{backupId})
+      match /backups/{backupId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(backupId) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() &&
+          isValidId(userId) &&
+          ((isOwner(userId) && resource.data.ownerId == request.auth.uid) || isBootstrapAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(backupId) &&
+          isValidBackupSlot(incoming(), userId, backupId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isVerifiedOwner(userId) || isAdmin()) &&
+          isApprovedUserDoc(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(backupId) &&
+          isValidBackupSlot(incoming(), userId, backupId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().envScope == existing().envScope &&
+          incoming().backupId == existing().backupId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Owner or Admin overwrites backup slot payload
+            (
+              (isVerifiedOwner(userId) || isAdmin()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'label',
+                'meetupName',
+                'fileName',
+                'payload',
+                'updatedAt'
+              ])
+            )
+          ) &&
+          isApprovedUserDoc(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(backupId) &&
+          (isVerifiedOwner(userId) || isAdmin());
+      }
+    }
+
+    // 3. Public Read-Only QR Live Scoreboard (/liveBoards/{shareCode})
+    // Unauthenticated QR viewers may ONLY get by exact shareCode; listing is forbidden.
+    match /liveBoards/{shareCode} {
+      allow get: if isValidId(shareCode) && shareCode.size() >= 6 && shareCode.size() <= 32;
+      allow list: if false;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(shareCode) &&
+        shareCode.size() >= 12 &&
+        isValidLiveBoard(incoming(), shareCode) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().ownerId == request.auth.uid || isAdmin()) &&
+        userParentExists(incoming().ownerId) &&
+        get(/databases/$(database)/documents/users/$(incoming().ownerId)).data.liveShareCode == shareCode;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(shareCode) &&
+        isValidLiveBoard(incoming(), shareCode) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().envScope == existing().envScope &&
+        incoming().shareCode == existing().shareCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Organizer or Admin publishes live court & match snapshot
+          (
+            (existing().ownerId == request.auth.uid || isAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hostDisplayName',
+              'meetupName',
+              'viewingWorkoutDate',
+              'courts',
+              'activeMatches',
+              'queuedMatches',
+              'players',
+              'archivedPlayers',
+              'roundHistory',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(shareCode) &&
+        (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // 4. Server-Only Persistent Collections for App-Native Accounts & Runtime Config
+    // Accessed exclusively by the Express backend via Firebase Admin SDK; all client SDK access is denied.
+    match /nativeUsers/{docId} {
+      allow read, write: if false;
+    }
+
+    match /nativeVerificationCodes/{docId} {
+      allow read, write: if false;
+    }
+
+    match /nativeUserEnvelopes/{docId} {
+      allow read, write: if false;
+
+      match /chunks/{chunkId} {
+        allow read, write: if false;
+      }
+    }
+
+    match /nativeBackupSlots/{docId} {
+      allow read, write: if false;
+    }
+
+    match /nativeRuntimeConfig/{configKey} {
+      allow read, write: if false;
+    }
+
+    match /nativeVoiceAnnouncements/{docId} {
+      allow read, write: if false;
+    }
+
+    match /nativeQrVoiceAnnouncements/{docId} {
+      allow read, write: if false;
+    }
+  }
+}
