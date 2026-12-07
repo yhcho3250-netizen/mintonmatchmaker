@@ -24,6 +24,14 @@ import {
   setDeviceStorageItem,
   subscribeDeviceStorageHydration,
 } from '../utils/deviceStorage';
+import {
+  loadBulkRegisterDraft,
+  saveBulkRegisterDraft,
+  clearBulkRegisterDraft,
+  type BulkRegisterDraftAmbiguousGroup,
+  type BulkRegisterDraftPayload,
+} from '../utils/bulkRegisterDraftStorage';
+import { getStoredAuthUser } from '../utils/authStorage';
 import { useBackHandler } from '../utils/backHandler';
 import { useAppTheme } from '../utils/themeStorage';
 
@@ -480,6 +488,164 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
   const [stepBannerMessage, setStepBannerMessage] = useState<string | null>(null);
   const [modalAlert, setModalAlert] = useState<string | null>(null);
   const [showPamphlet, setShowPamphlet] = useState(false);
+  const [hasRestoredDraftNotice, setHasRestoredDraftNotice] = useState(false);
+
+  // 모달 내부 최신 편집 상태를 동기적으로 플러시하기 위한 ref (닫기·탭 전환·페이지 이탈 시 유실 방지)
+  const draftStateRef = useRef<{
+    step: 'input' | 'duplicate_select' | 'new_members';
+    bulkText: string;
+    ambiguousGroups: AmbiguousNameGroup[];
+    selectedDuplicateMemberIds: Record<string, string[]>;
+    newMemberDrafts: NewMemberDraft[];
+    accumulatedAddedCount: number;
+    accumulatedSkippedNames: string[];
+    accumulatedRestoredNames: string[];
+    accumulatedUpdatedConeNames: string[];
+    stepBannerMessage: string | null;
+  }>({
+    step: 'input',
+    bulkText: '',
+    ambiguousGroups: [],
+    selectedDuplicateMemberIds: {},
+    newMemberDrafts: [],
+    accumulatedAddedCount: 0,
+    accumulatedSkippedNames: [],
+    accumulatedRestoredNames: [],
+    accumulatedUpdatedConeNames: [],
+    stepBannerMessage: null,
+  });
+  const masterMembersRef = useRef<MasterMember[]>(masterMembers);
+  masterMembersRef.current = masterMembers;
+  const suppressDraftSaveRef = useRef(false);
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+
+  draftStateRef.current = {
+    step,
+    bulkText,
+    ambiguousGroups,
+    selectedDuplicateMemberIds,
+    newMemberDrafts,
+    accumulatedAddedCount,
+    accumulatedSkippedNames,
+    accumulatedRestoredNames,
+    accumulatedUpdatedConeNames,
+    stepBannerMessage,
+  };
+
+  const serializeAmbiguousGroups = (groups: AmbiguousNameGroup[]): BulkRegisterDraftAmbiguousGroup[] =>
+    groups.map((g) => ({
+      key: g.key,
+      searchName: g.searchName,
+      matchedMemberIds: g.matchedMembers.map((m) => m.id),
+      matchedMembersFallback: g.matchedMembers.slice(0, 40).map((m) => ({
+        id: m.id,
+        name: m.name,
+        gender: m.gender,
+        tier: m.tier,
+      })),
+      ...(g.coneNumber ? { coneNumber: g.coneNumber } : {}),
+    }));
+
+  const hydrateAmbiguousGroups = (
+    savedGroups: BulkRegisterDraftAmbiguousGroup[] | undefined,
+    latestMembers: MasterMember[]
+  ): AmbiguousNameGroup[] => {
+    if (!savedGroups || savedGroups.length === 0) return [];
+    const byId = new Map<string, MasterMember>();
+    latestMembers.forEach((m) => byId.set(m.id, m));
+
+    const hydrated: AmbiguousNameGroup[] = [];
+    for (const sg of savedGroups) {
+      const freshByName = findMasterMembersExactName(sg.searchName, latestMembers);
+      let matchedMembers: MasterMember[] = [];
+      if (freshByName.length > 0) {
+        matchedMembers = freshByName;
+      } else {
+        const resolvedByIds = sg.matchedMemberIds
+          .map((id) => byId.get(id))
+          .filter((m): m is MasterMember => Boolean(m));
+        if (resolvedByIds.length > 0) {
+          matchedMembers = resolvedByIds;
+        } else if (sg.matchedMembersFallback && sg.matchedMembersFallback.length > 0) {
+          matchedMembers = sg.matchedMembersFallback.map((fb) => ({
+            id: fb.id,
+            name: fb.name,
+            gender: fb.gender,
+            tier: fb.tier,
+            registeredAt: Date.now(),
+          }));
+        }
+      }
+      if (matchedMembers.length > 0) {
+        hydrated.push({
+          key: sg.key,
+          searchName: sg.searchName,
+          matchedMembers,
+          coneNumber: sg.coneNumber,
+        });
+      }
+    }
+    return hydrated;
+  };
+
+  const cancelScheduledDraftSave = () => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+  };
+
+  const flushDraftToStorageNow = () => {
+    cancelScheduledDraftSave();
+    if (suppressDraftSaveRef.current) return;
+    // 로그아웃 직후 언마운트 시 이전 계정의 초안이 게스트 저장소에 잔류하지 않도록 차단
+    if (isLoggedIn && !getStoredAuthUser()) return;
+    const snap = draftStateRef.current;
+    const payload: Omit<BulkRegisterDraftPayload, 'dateKey' | 'sessionDateKey' | 'updatedAt'> = {
+      step: snap.step,
+      bulkText: snap.bulkText,
+      ambiguousGroups: serializeAmbiguousGroups(snap.ambiguousGroups),
+      selectedDuplicateMemberIds: snap.selectedDuplicateMemberIds,
+      newMemberDrafts: snap.newMemberDrafts,
+      accumulatedAddedCount: snap.accumulatedAddedCount,
+      accumulatedSkippedNames: snap.accumulatedSkippedNames,
+      accumulatedRestoredNames: snap.accumulatedRestoredNames,
+      accumulatedUpdatedConeNames: snap.accumulatedUpdatedConeNames,
+      stepBannerMessage: snap.stepBannerMessage ?? undefined,
+    };
+    saveBulkRegisterDraft(payload);
+  };
+
+  const clearDraftAndResetToEmptyInput = () => {
+    cancelScheduledDraftSave();
+    draftStateRef.current = {
+      step: 'input',
+      bulkText: '',
+      ambiguousGroups: [],
+      selectedDuplicateMemberIds: {},
+      newMemberDrafts: [],
+      accumulatedAddedCount: 0,
+      accumulatedSkippedNames: [],
+      accumulatedRestoredNames: [],
+      accumulatedUpdatedConeNames: [],
+      stepBannerMessage: null,
+    };
+    clearBulkRegisterDraft();
+    setStep('input');
+    setBulkText('');
+    setAmbiguousGroups([]);
+    setSelectedDuplicateMemberIds({});
+    setNewMemberDrafts([]);
+    setAccumulatedAddedCount(0);
+    setAccumulatedSkippedNames([]);
+    setAccumulatedRestoredNames([]);
+    setAccumulatedUpdatedConeNames([]);
+    setStepBannerMessage(null);
+    setModalAlert(null);
+    setHasRestoredDraftNotice(false);
+  };
 
   // 출석체크 체크박스 상태 (체크 시 일괄등록된 선수가 참가자 명단에 빗금 및 출석 버튼 대기 상태로 등록, 비체크 시 즉시 출석 등록)
   const [isAttendanceCheckEnabled, setIsAttendanceCheckEnabled] = useState<boolean>(() => {
@@ -494,6 +660,41 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
           restored[DEVICE_STORAGE_KEYS.BULK_ATTENDANCE_CHECK_ENABLED] === 'true'
         );
       }
+      // 원격(타 기기)에서 일괄등록 임시저장이 비워졌거나 새 초안이 들어온 경우 모달이 열려 있을 때 안전하게 반영
+      if (DEVICE_STORAGE_KEYS.BULK_REGISTER_DRAFT in restored && isOpenRef.current) {
+        const snap = draftStateRef.current;
+        const hasLocalInput =
+          snap.bulkText.trim().length > 0 ||
+          snap.ambiguousGroups.length > 0 ||
+          snap.newMemberDrafts.length > 0;
+        const remoteDraft = loadBulkRegisterDraft();
+        if (!remoteDraft && !hasLocalInput) {
+          setHasRestoredDraftNotice(false);
+        } else if (remoteDraft && !hasLocalInput) {
+          const hydratedGroups = hydrateAmbiguousGroups(
+            remoteDraft.ambiguousGroups,
+            masterMembersRef.current
+          );
+          const restoredNewDrafts = remoteDraft.newMemberDrafts ?? [];
+          let resolvedStep = remoteDraft.step;
+          if (resolvedStep === 'duplicate_select' && hydratedGroups.length === 0) {
+            resolvedStep = restoredNewDrafts.length > 0 ? 'new_members' : 'input';
+          } else if (resolvedStep === 'new_members' && restoredNewDrafts.length === 0) {
+            resolvedStep = 'input';
+          }
+          setStep(resolvedStep);
+          setBulkText(remoteDraft.bulkText);
+          setAmbiguousGroups(hydratedGroups);
+          setSelectedDuplicateMemberIds(remoteDraft.selectedDuplicateMemberIds ?? {});
+          setNewMemberDrafts(restoredNewDrafts);
+          setAccumulatedAddedCount(remoteDraft.accumulatedAddedCount ?? 0);
+          setAccumulatedSkippedNames(remoteDraft.accumulatedSkippedNames ?? []);
+          setAccumulatedRestoredNames(remoteDraft.accumulatedRestoredNames ?? []);
+          setAccumulatedUpdatedConeNames(remoteDraft.accumulatedUpdatedConeNames ?? []);
+          setStepBannerMessage(remoteDraft.stepBannerMessage ?? null);
+          setHasRestoredDraftNotice(true);
+        }
+      }
     });
   }, []);
 
@@ -503,29 +704,116 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     setDeviceStorageItem(DEVICE_STORAGE_KEYS.BULK_ATTENDANCE_CHECK_ENABLED, String(checked));
   };
 
-  // 모달이 열릴 때 상태 초기화
+  // 모달이 열릴 때: 당일(AM 04:00 경계 이내) 임시저장된 입력 정보가 있으면 자동 복원, 하루가 지났거나 없으면 깨끗하게 초기화
   useEffect(() => {
     if (isOpen) {
-      setStep('input');
-      setBulkText('');
-      setAmbiguousGroups([]);
-      setSelectedDuplicateMemberIds({});
-      setNewMemberDrafts([]);
-      setAccumulatedAddedCount(0);
-      setAccumulatedSkippedNames([]);
-      setAccumulatedRestoredNames([]);
-      setAccumulatedUpdatedConeNames([]);
-      setStepBannerMessage(null);
+      suppressDraftSaveRef.current = false;
       setModalAlert(null);
       setShowPamphlet(false);
-      requestAnimationFrame(() => {
-        try {
-          textareaRef.current?.focus({ preventScroll: true });
-        } catch {
-          textareaRef.current?.focus();
+
+      const savedDraft = loadBulkRegisterDraft(new Date());
+      if (savedDraft) {
+        const hydratedGroups = hydrateAmbiguousGroups(
+          savedDraft.ambiguousGroups,
+          masterMembersRef.current
+        );
+        const restoredNewDrafts = savedDraft.newMemberDrafts ?? [];
+        let resolvedStep = savedDraft.step;
+        if (resolvedStep === 'duplicate_select' && hydratedGroups.length === 0) {
+          resolvedStep = restoredNewDrafts.length > 0 ? 'new_members' : 'input';
+        } else if (resolvedStep === 'new_members' && restoredNewDrafts.length === 0) {
+          resolvedStep = 'input';
         }
-      });
+
+        setStep(resolvedStep);
+        setBulkText(savedDraft.bulkText);
+        setAmbiguousGroups(hydratedGroups);
+        setSelectedDuplicateMemberIds(savedDraft.selectedDuplicateMemberIds ?? {});
+        setNewMemberDrafts(restoredNewDrafts);
+        setAccumulatedAddedCount(savedDraft.accumulatedAddedCount ?? 0);
+        setAccumulatedSkippedNames(savedDraft.accumulatedSkippedNames ?? []);
+        setAccumulatedRestoredNames(savedDraft.accumulatedRestoredNames ?? []);
+        setAccumulatedUpdatedConeNames(savedDraft.accumulatedUpdatedConeNames ?? []);
+        setStepBannerMessage(savedDraft.stepBannerMessage ?? null);
+        setHasRestoredDraftNotice(true);
+
+        if (resolvedStep === 'input') {
+          requestAnimationFrame(() => {
+            try {
+              textareaRef.current?.focus({ preventScroll: true });
+            } catch {
+              textareaRef.current?.focus();
+            }
+          });
+        }
+      } else {
+        setStep('input');
+        setBulkText('');
+        setAmbiguousGroups([]);
+        setSelectedDuplicateMemberIds({});
+        setNewMemberDrafts([]);
+        setAccumulatedAddedCount(0);
+        setAccumulatedSkippedNames([]);
+        setAccumulatedRestoredNames([]);
+        setAccumulatedUpdatedConeNames([]);
+        setStepBannerMessage(null);
+        setHasRestoredDraftNotice(false);
+        requestAnimationFrame(() => {
+          try {
+            textareaRef.current?.focus({ preventScroll: true });
+          } catch {
+            textareaRef.current?.focus();
+          }
+        });
+      }
+    } else {
+      cancelScheduledDraftSave();
     }
+  }, [isOpen]);
+
+  // 편집 중 디바운스 자동 저장 (1.2초: 키 입력마다 DB 쓰기 방지 + 일시 정지 시 안전 보관)
+  useEffect(() => {
+    if (!isOpen || suppressDraftSaveRef.current) return;
+    cancelScheduledDraftSave();
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      flushDraftToStorageNow();
+    }, 1200);
+    return () => {
+      cancelScheduledDraftSave();
+    };
+  }, [
+    isOpen,
+    step,
+    bulkText,
+    ambiguousGroups,
+    selectedDuplicateMemberIds,
+    newMemberDrafts,
+    accumulatedAddedCount,
+    accumulatedSkippedNames,
+    accumulatedRestoredNames,
+    accumulatedUpdatedConeNames,
+    stepBannerMessage,
+  ]);
+
+  // 페이지 전환·앱 백그라운드 전환·언마운트 시 작성 중인 내용 즉시 저장 보장
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDraftToStorageNow();
+      }
+    };
+    const handlePageHide = () => {
+      flushDraftToStorageNow();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      flushDraftToStorageNow();
+    };
   }, [isOpen]);
 
   // 전체 회원 관리(masterMembers)가 실시간으로 변경될 때 동명이인 검색 결과 그룹도 실시간 동기화
@@ -621,6 +909,11 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     };
   }, [bulkText, masterMembers]);
 
+  const handleClosePreservingDraft = () => {
+    flushDraftToStorageNow();
+    onClose();
+  };
+
   useBackHandler(() => {
     if (!isOpen) return false;
     if (modalAlert !== null) {
@@ -635,7 +928,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
       setStep('input');
       return true;
     }
-    onClose();
+    handleClosePreservingDraft();
     return true;
   }, isOpen);
 
@@ -647,6 +940,12 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
     restoredList: string[],
     updatedConeList: string[] = []
   ) => {
+    // 일괄 등록이 정상 완료되었으므로 임시저장 초안은 깨끗하게 비움
+    suppressDraftSaveRef.current = true;
+    cancelScheduledDraftSave();
+    clearBulkRegisterDraft();
+    setHasRestoredDraftNotice(false);
+
     const parts: string[] = [];
     if (totalAdded > 0) {
       parts.push(
@@ -1253,17 +1552,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  if (accumulatedAddedCount > 0) {
-                    finalizeAndClose(
-                      accumulatedAddedCount,
-                      accumulatedSkippedNames,
-                      accumulatedRestoredNames
-                    );
-                  } else {
-                    onClose();
-                  }
-                }}
+                onClick={handleClosePreservingDraft}
                 className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
                 aria-label="참가자 일괄 등록 닫기"
               >
@@ -1337,12 +1626,17 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         <span>전체회원 {masterMembers.length}명 동기화</span>
                       </span>
                     )}
+                    {hasRestoredDraftNotice && bulkText.trim().length > 0 && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
+                        작성 중 내용 유지됨
+                      </span>
+                    )}
                   </div>
                   {bulkText && (
                     <button
                       type="button"
                       onClick={() => {
-                        setBulkText('');
+                        clearDraftAndResetToEmptyInput();
                         textareaRef.current?.focus();
                       }}
                       className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center gap-1 cursor-pointer transition-colors"
@@ -1356,7 +1650,13 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                   ref={textareaRef}
                   rows={7}
                   value={bulkText}
-                  onChange={(e) => setBulkText(e.target.value)}
+                  onChange={(e) => {
+                    setBulkText(e.target.value);
+                    if (hasRestoredDraftNotice && !e.target.value.trim()) {
+                      setHasRestoredDraftNotice(false);
+                    }
+                  }}
+                  onBlur={flushDraftToStorageNow}
                   placeholder={`예시 1 (이름만 / 꼬깔번호 함께 입력):\n홍길동 12, 김철수5, 이영희\n\n예시 2 (띄어쓰기만으로 선수이름 성별 급수 입력):\n박지성 남 A, 손흥민 10 남 S, 김연경 여 B (박지성/남/A 도 가능)`}
                   className="w-full p-3.5 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-500 focus:outline-none leading-relaxed resize-y"
                 />
@@ -1405,7 +1705,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
             <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950/80 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleClosePreservingDraft}
                 className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
               >
                 닫기
@@ -1581,15 +1881,22 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    soundEffects.playScorePoint();
+                    clearDraftAndResetToEmptyInput();
+                  }}
+                  className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-rose-500/10 text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-700 font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer"
+                  title="임시저장된 입력을 비우고 처음부터 다시 입력합니다"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>초기화</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     if (newMemberDrafts.length > 0) {
                       setStep('new_members');
                     } else {
-                      finalizeAndClose(
-                        accumulatedAddedCount,
-                        accumulatedSkippedNames,
-                        accumulatedRestoredNames,
-                        accumulatedUpdatedConeNames
-                      );
+                      handleClosePreservingDraft();
                     }
                   }}
                   className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
@@ -1693,6 +2000,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         type="text"
                         value={draft.name}
                         onChange={(e) => handleUpdateDraftName(draft.id, e.target.value)}
+                        onBlur={flushDraftToStorageNow}
                         placeholder="신규 회원 이름"
                         className="flex-1 min-w-0 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 focus:border-emerald-500 rounded-xl text-xs sm:text-sm font-bold text-slate-900 dark:text-white focus:outline-none"
                       />
@@ -1700,6 +2008,7 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                         type="text"
                         value={draft.coneNumber ?? ''}
                         onChange={(e) => handleUpdateDraftCone(draft.id, e.target.value)}
+                        onBlur={flushDraftToStorageNow}
                         placeholder="꼬깔"
                         title="꼬깔 번호 (선택)"
                         className="w-14 px-2 py-1.5 bg-white dark:bg-slate-900 border border-amber-500/40 focus:border-amber-400 rounded-xl text-xs sm:text-sm font-mono font-bold text-amber-700 dark:text-amber-300 placeholder-slate-500 text-center focus:outline-none shrink-0"
@@ -1790,16 +2099,21 @@ export const BulkRegisterModal: React.FC<BulkRegisterModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    finalizeAndClose(
-                      accumulatedAddedCount,
-                      accumulatedSkippedNames,
-                      accumulatedRestoredNames,
-                      accumulatedUpdatedConeNames
-                    );
+                    soundEffects.playScorePoint();
+                    clearDraftAndResetToEmptyInput();
                   }}
+                  className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-rose-500/10 text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-700 font-bold text-xs flex items-center gap-1 transition-colors cursor-pointer"
+                  title="임시저장된 입력을 비우고 처음부터 다시 입력합니다"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>초기화</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClosePreservingDraft}
                   className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
                 >
-                  취소
+                  닫기
                 </button>
                 <button
                   type="submit"

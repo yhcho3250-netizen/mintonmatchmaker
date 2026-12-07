@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import {
+  DEVICE_STORAGE_KEYS,
+  setDeviceStorageItem,
+  subscribeDeviceStorageHydration,
+} from './deviceStorage';
 
 export type AppThemeMode = 'dark' | 'night';
 
@@ -16,6 +21,7 @@ export interface ThemeSystemBarColors {
 }
 
 export const THEME_STORAGE_KEY = 'minton_matchmaker_theme_v1';
+export const THEME_COOKIE_NAME = 'minton_theme';
 const THEME_CHANGE_EVENT = 'minton-theme-change';
 
 const DARK_BAR_COLOR = '#020617'; // Harmonious deep slate-950 canvas (blends seamlessly with translucent dark top/bottom bars)
@@ -41,6 +47,7 @@ declare global {
       getSystemInsetsJson?: () => string;
       openExternal?: (url: string) => void;
       shareText?: (title: string, text: string) => void;
+      getSavedThemeMode?: () => string;
       setThemeMode?: (mode: string) => void;
       setSystemBarColors?: (
         statusBarColor: string,
@@ -154,6 +161,74 @@ export function resolveSystemBarColors(
   };
 }
 
+export interface LaunchSplashThemeColors {
+  mode: AppThemeMode;
+  backgroundColor: string;
+  themeColor: string;
+  appleStatusBarStyle: 'black-translucent' | 'default';
+  isDark: boolean;
+}
+
+export function resolveLaunchSplashThemeColors(mode: AppThemeMode): LaunchSplashThemeColors {
+  const isDark = mode === 'dark';
+  return {
+    mode,
+    backgroundColor: isDark ? DARK_PAGE_BG : '#ffffff',
+    themeColor: isDark ? DARK_BAR_COLOR : '#ffffff',
+    appleStatusBarStyle: isDark ? 'black-translucent' : 'default',
+    isDark,
+  };
+}
+
+export function readThemeCookie(): AppThemeMode | null {
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') return null;
+  try {
+    const match = document.cookie.match(/(?:^|;\s*)minton_theme=(night|dark)(?:;|$)/i);
+    if (!match) return null;
+    return match[1].toLowerCase() === 'night' ? 'night' : 'dark';
+  } catch {
+    return null;
+  }
+}
+
+export function writeThemeCookie(mode: AppThemeMode): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const secureAttr =
+      typeof window !== 'undefined' && window.location?.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${THEME_COOKIE_NAME}=${mode}; path=/; max-age=31536000; SameSite=Lax${secureAttr}`;
+  } catch {
+    // Ignore cookie errors in restricted contexts
+  }
+}
+
+export function syncManifestThemeLink(mode: AppThemeMode): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  try {
+    const nextHref = `/manifest.webmanifest?theme=${mode}`;
+    let link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'manifest';
+      document.head.appendChild(link);
+    }
+    if (link.getAttribute('href') !== nextHref) {
+      link.setAttribute('href', nextHref);
+    }
+  } catch {
+    // Ignore DOM errors
+  }
+}
+
+function isLaunchSplashCurrentlyVisible(): boolean {
+  if (typeof document === 'undefined') return false;
+  if (document.documentElement.classList.contains('native-apk-splash')) return false;
+  const splashEl = document.getElementById('app-launch-splash');
+  if (!splashEl) return false;
+  if (splashEl.style.opacity === '0' || splashEl.style.display === 'none') return false;
+  return true;
+}
+
 export function getStoredThemeMode(): AppThemeMode {
   if (typeof window === 'undefined') return 'dark';
   try {
@@ -163,6 +238,28 @@ export function getStoredThemeMode(): AppThemeMode {
     }
   } catch {
     // Ignore storage access errors in private/sandboxed modes
+  }
+  try {
+    const nativeMode = window.AndroidBridge?.getSavedThemeMode?.();
+    if (nativeMode === 'night' || nativeMode === 'dark') {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, nativeMode);
+      } catch {
+        // Ignore storage write errors
+      }
+      return nativeMode;
+    }
+  } catch {
+    // Ignore native bridge access errors
+  }
+  const cookieMode = readThemeCookie();
+  if (cookieMode) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, cookieMode);
+    } catch {
+      // Ignore storage write errors
+    }
+    return cookieMode;
   }
   return 'dark';
 }
@@ -185,14 +282,19 @@ function updateThemeColorMetaTag(color: string): void {
 function applySystemBarsToEnvironment(colors: ThemeSystemBarColors): void {
   if (typeof document === 'undefined') return;
 
+  const splashVisible = isLaunchSplashCurrentlyVisible();
+  const splashColors = resolveLaunchSplashThemeColors(colors.mode);
+
   const root = document.documentElement;
   root.style.colorScheme = colors.colorScheme;
-  root.style.backgroundColor = colors.pageBackgroundColor;
+  root.style.backgroundColor = splashVisible
+    ? splashColors.backgroundColor
+    : colors.pageBackgroundColor;
   root.style.setProperty('--app-status-bar-color', colors.statusBarColor);
   root.style.setProperty('--app-nav-bar-color', colors.navigationBarColor);
   root.dataset.headerHidden = colors.surface === 'header_hidden' ? 'true' : 'false';
 
-  updateThemeColorMetaTag(colors.statusBarColor);
+  updateThemeColorMetaTag(splashVisible ? splashColors.themeColor : colors.statusBarColor);
 
   const appleStatusMeta = document.querySelector<HTMLMetaElement>(
     'meta[name="apple-mobile-web-app-status-bar-style"]'
@@ -232,6 +334,16 @@ export function applyThemeModeToDocument(
 
   root.classList.toggle('dark', isDark);
   root.dataset.theme = mode;
+
+  writeThemeCookie(mode);
+  syncManifestThemeLink(mode);
+
+  const splashEl = document.getElementById('app-launch-splash');
+  if (splashEl) {
+    const splashColors = resolveLaunchSplashThemeColors(mode);
+    splashEl.style.backgroundColor = splashColors.backgroundColor;
+    splashEl.dataset.theme = mode;
+  }
 
   const colors = resolveSystemBarColors(mode, surface);
   applySystemBarsToEnvironment(colors);
@@ -302,15 +414,30 @@ if (typeof window !== 'undefined') {
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.orientation = detectViewportOrientation();
   }
+  // 클라우드 계정 실시간 동기화 / 기기 내부 저장소 복원 / 백업 복원 시 테마 즉시 전역 반영
+  subscribeDeviceStorageHydration((restored) => {
+    if (DEVICE_STORAGE_KEYS.THEME_MODE in restored) {
+      const next = restored[DEVICE_STORAGE_KEYS.THEME_MODE];
+      if (next === 'dark' || next === 'night') {
+        persistAndApplyThemeMode(next, { syncToDeviceStorage: false });
+      }
+    }
+  });
 }
 
-export function persistAndApplyThemeMode(mode: AppThemeMode): void {
+export function persistAndApplyThemeMode(
+  mode: AppThemeMode,
+  options?: { syncToDeviceStorage?: boolean }
+): void {
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, mode);
     } catch {
       // Ignore storage quota / privacy errors
     }
+  }
+  if (options?.syncToDeviceStorage !== false) {
+    setDeviceStorageItem(DEVICE_STORAGE_KEYS.THEME_MODE, mode);
   }
   applyThemeModeToDocument(mode, activeSystemBarSurface);
   if (typeof window !== 'undefined') {

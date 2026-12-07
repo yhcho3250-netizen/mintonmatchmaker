@@ -25,6 +25,7 @@ export const DEVICE_STORAGE_KEYS = {
   ARCHIVED_PLAYERS: 'minton_matchmaker_archived_players_v1',
   CONE_CHECK_ENABLED: 'minton_matchmaker_cone_check_enabled_v1',
   BULK_ATTENDANCE_CHECK_ENABLED: 'minton_matchmaker_bulk_attendance_check_enabled_v1',
+  BULK_REGISTER_DRAFT: 'minton_matchmaker_bulk_register_draft_v1',
   COURT_SCROLL_MODE: 'court_view_scroll_mode',
   SOUND_ENABLED: 'minton_matchmaker_sound_enabled_v1',
   WORKOUT_RECORDS: 'minton_matchmaker_workout_records_v1',
@@ -32,6 +33,7 @@ export const DEVICE_STORAGE_KEYS = {
   TODAY_LIVE_STASH: 'minton_matchmaker_today_live_stash_v1',
   VIEWING_WORKOUT_DATE: 'minton_matchmaker_viewing_workout_date_v1',
   FOUR_AM_STATE: 'minton_matchmaker_four_am_state_v1',
+  THEME_MODE: 'minton_matchmaker_theme_v1',
 } as const;
 
 type DeviceStorageSnapshot = Record<string, string>;
@@ -518,6 +520,7 @@ const REMOVABLE_SESSION_STORAGE_KEYS = new Set<string>([
   DEVICE_STORAGE_KEYS.TODAY_LIVE_STASH,
   DEVICE_STORAGE_KEYS.VIEWING_WORKOUT_DATE,
   DEVICE_STORAGE_KEYS.FOUR_AM_STATE,
+  DEVICE_STORAGE_KEYS.BULK_REGISTER_DRAFT,
 ]);
 
 /**
@@ -943,6 +946,7 @@ export function buildDeviceBackupPayload(
   const nullableKeys = new Set<string>([
     DEVICE_STORAGE_KEYS.TODAY_LIVE_STASH,
     DEVICE_STORAGE_KEYS.VIEWING_WORKOUT_DATE,
+    DEVICE_STORAGE_KEYS.BULK_REGISTER_DRAFT,
   ]);
 
   for (const key of Object.values(DEVICE_STORAGE_KEYS)) {
@@ -1829,10 +1833,11 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): RestoreDevice
           }
         }
 
-        // Nullable keys (TODAY_LIVE_STASH, VIEWING_WORKOUT_DATE)
+        // Nullable keys (TODAY_LIVE_STASH, VIEWING_WORKOUT_DATE, BULK_REGISTER_DRAFT)
         if (
           targetKey === DEVICE_STORAGE_KEYS.VIEWING_WORKOUT_DATE ||
-          targetKey === DEVICE_STORAGE_KEYS.TODAY_LIVE_STASH
+          targetKey === DEVICE_STORAGE_KEYS.TODAY_LIVE_STASH ||
+          targetKey === DEVICE_STORAGE_KEYS.BULK_REGISTER_DRAFT
         ) {
           if (
             matchedVal === null ||
@@ -1865,6 +1870,16 @@ export function parseAndRestoreDeviceBackupJson(jsonText: string): RestoreDevice
               restoredKeys[targetKey] = val;
               continue;
             }
+          }
+
+          if (targetKey === DEVICE_STORAGE_KEYS.THEME_MODE) {
+            const normalizedTheme =
+              typeof matchedVal === 'string' ? matchedVal.trim().toLowerCase() : '';
+            if (normalizedTheme === 'night' || normalizedTheme === 'dark') {
+              setDeviceStorageItem(targetKey, normalizedTheme);
+              restoredKeys[targetKey] = normalizedTheme;
+            }
+            continue;
           }
 
           const val =

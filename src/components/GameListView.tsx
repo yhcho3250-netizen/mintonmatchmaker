@@ -108,6 +108,7 @@ interface GameListViewProps {
   conflictPlayerIds?: string[];
   conflictMatchPlayers?: Record<string, string[]>;
   conflictMatchTargetCourts?: Record<string, number>;
+  conflictResetNonce?: number;
   onClearConflictHighlight?: (matchId?: string) => void;
   onSwapActiveCourtPlayer?: (
     playerId: string,
@@ -177,6 +178,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
   conflictPlayerIds = [],
   conflictMatchPlayers,
   conflictMatchTargetCourts,
+  conflictResetNonce = 0,
   onClearConflictHighlight,
   onSwapActiveAndBench,
   onSwapActivePlayers,
@@ -642,6 +644,29 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
   // Local conflict target courts state when duplicate player warning occurs
   const [localConflictTargetCourts, setLocalConflictTargetCourts] = useState<Record<string, number>>({});
+  const prevConflictResetNonceRef = useRef<number>(conflictResetNonce);
+  const prevExternalConflictCountRef = useRef<number>(
+    conflictMatchTargetCourts ? Object.keys(conflictMatchTargetCourts).length : 0
+  );
+
+  // 다른 페이지·메뉴·모달 이동 등으로 상위에서 중복 선수 표시 취소 신호가 오면 로컬 중복 상태도 즉시 초기화
+  useEffect(() => {
+    if (prevConflictResetNonceRef.current === conflictResetNonce) return;
+    prevConflictResetNonceRef.current = conflictResetNonce;
+    setLocalConflictTargetCourts({});
+    setActiveAssignCourtNumber(null);
+    setWarningAlertModal((prev) =>
+      prev?.message === '타코트에 동일한 선수가 운동중 입니다' ? null : prev
+    );
+  }, [conflictResetNonce]);
+
+  useEffect(() => {
+    const extCount = conflictMatchTargetCourts ? Object.keys(conflictMatchTargetCourts).length : 0;
+    if (prevExternalConflictCountRef.current > 0 && extCount === 0) {
+      setLocalConflictTargetCourts({});
+    }
+    prevExternalConflictCountRef.current = extCount;
+  }, [conflictMatchTargetCourts]);
 
   useEffect(() => {
     setLocalConflictTargetCourts((prev) => {
@@ -834,9 +859,6 @@ export const GameListView: React.FC<GameListViewProps> = ({
 
       // n코트 버튼 클릭/터치는 handleCourtButtonClick에서 처리
       if (target.closest('[data-court-assign-btn="true"]')) return;
-
-      // 코트 현황 탭 / 코트 현황으로 이동 버튼 클릭 시에는 코트 현황에서도 중복 선수를 확인/교체할 수 있도록 유지
-      if (target.closest('[data-keep-conflict-nav="true"]')) return;
 
       // 중복 배정된 선수(주황색 테두리 발광)를 클릭/터치하여 교체하려는 경우 유지
       if (target.closest('[data-conflict-duplicate-player="true"]')) return;
@@ -2348,6 +2370,9 @@ export const GameListView: React.FC<GameListViewProps> = ({
                   type="button"
                   onClick={() => {
                     soundEffects.playRacketHit();
+                    setActiveAssignCourtNumber(null);
+                    setLocalConflictTargetCourts({});
+                    onClearConflictHighlight?.();
                     onGoToCourtsTab?.();
                   }}
                   title="코트 현황으로 이동하여 코트를 추가합니다"
@@ -2500,8 +2525,12 @@ export const GameListView: React.FC<GameListViewProps> = ({
               )}
 
               <button
-                data-keep-conflict-nav="true"
-                onClick={onGoToCourtsTab}
+                onClick={() => {
+                  setActiveAssignCourtNumber(null);
+                  setLocalConflictTargetCourts({});
+                  onClearConflictHighlight?.();
+                  onGoToCourtsTab?.();
+                }}
                 className="justify-center px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 active:scale-95 text-slate-800 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white font-bold text-xs rounded-xl border border-slate-300/80 dark:border-slate-700/80 transition-all cursor-pointer inline-flex items-center gap-1.5"
               >
                 <span>코트 현황으로 이동</span>
@@ -3194,11 +3223,11 @@ export const GameListView: React.FC<GameListViewProps> = ({
                           </span>
                         )}
                         {isPlayingInCourt ? (
-                          <span className="text-[9px] text-emerald-700 dark:text-emerald-300 font-semibold shrink-0">
+                          <span className="font-sans text-[10px] font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
                             코트
                           </span>
                         ) : isQueued ? (
-                          <span className="text-[9px] text-amber-700 dark:text-amber-300 font-semibold shrink-0">
+                          <span className="font-sans text-[10px] font-bold text-amber-700 dark:text-amber-300 tabular-nums shrink-0">
                             대기 {queuedCount}
                           </span>
                         ) : null}
@@ -3211,8 +3240,8 @@ export const GameListView: React.FC<GameListViewProps> = ({
                       </span>
                     </div>
 
-                    <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
-                      <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                    <div className="mt-1.5 flex items-center justify-between font-sans text-[10px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                      <span className="font-sans text-[10px] font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         배정 {assignedCount} / 진행 {progressCount}
                       </span>
                       {isSameCourt ? (
@@ -3233,7 +3262,7 @@ export const GameListView: React.FC<GameListViewProps> = ({
                           교체
                         </span>
                       ) : !isPlayingInCourt ? (
-                        <span className="text-rose-500 font-bold font-mono tabular-nums">
+                        <span className="font-sans text-[10px] font-bold text-rose-500 tabular-nums">
                           {getPlayerWaitingMinutes(
                             player,
                             completedMatches,
@@ -3259,8 +3288,12 @@ export const GameListView: React.FC<GameListViewProps> = ({
             <span>코트 현황</span>
           </h2>
           <button
-            data-keep-conflict-nav="true"
-            onClick={onGoToCourtsTab}
+            onClick={() => {
+              setActiveAssignCourtNumber(null);
+              setLocalConflictTargetCourts({});
+              onClearConflictHighlight?.();
+              onGoToCourtsTab?.();
+            }}
             className="text-xs text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 font-semibold flex items-center gap-1 cursor-pointer"
           >
             <span>코트 현황으로 이동</span>

@@ -136,6 +136,7 @@ import {
   didFirstWorkoutStartInEarlyMorningWindow,
   sanitizeWorkoutSnapshotForStorage,
 } from './utils/workoutHistoryStorage';
+import { clearBulkRegisterDraft } from './utils/bulkRegisterDraftStorage';
 import {
   loadArchivedPlayers,
   saveArchivedPlayersToStorage,
@@ -174,6 +175,7 @@ import {
 } from './utils/deviceStorage';
 import { useAppTheme } from './utils/themeStorage';
 import { BackHandler, useBackHandler } from './utils/backHandler';
+import { voiceAnnouncer } from './utils/voiceAnnouncement';
 import { dismissAppLaunchSplash } from './utils/launchSplash';
 
 const LOCAL_STORAGE_KEY_PLAYERS = DEVICE_STORAGE_KEYS.PLAYERS;
@@ -224,7 +226,8 @@ function OrganizerApp() {
   // Navigation & Hardware Back Button Stack
   const [activeTab, setActiveTab] = useState<ActiveTab>('courts');
   const tabHistoryRef = useRef<ActiveTab[]>([]);
-  const [showExitConfirmModal, setShowExitConfirmModal] = useState<boolean>(false);
+  const [showExitToast, setShowExitToast] = useState<boolean>(false);
+  const lastExitBackPressAtRef = useRef<number>(0);
   const [appAlertMessage, setAppAlertMessage] = useState<string | null>(null);
   const [showLoginModal, setShowLoginModal] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -251,7 +254,7 @@ function OrganizerApp() {
       params.delete('return_login');
       const nextSearch = params.toString();
       const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-      window.history.replaceState({}, '', cleanUrl || '/');
+      window.history.replaceState(window.history.state ?? {}, '', cleanUrl || '/');
     }
   }, []);
   const [isFirebaseAuthAdmin, setIsFirebaseAuthAdmin] = useState<boolean>(() =>
@@ -471,6 +474,7 @@ function OrganizerApp() {
   const [selectedSwap, setSelectedSwap] = useState<SwapSelection | null>(null);
   const [selectedBenchPlayerIds, setSelectedBenchPlayerIds] = useState<string[]>([]);
   const [conflictMatchTargetCourts, setConflictMatchTargetCourts] = useState<Record<string, number>>({});
+  const [conflictResetNonce, setConflictResetNonce] = useState(0);
   const [gameListSwapSelection, setGameListSwapSelection] = useState<{
     matchId: string;
     playerId: string;
@@ -2734,6 +2738,14 @@ function OrganizerApp() {
     setConflictMatchTargetCourts({});
   }, []);
 
+  const handleCancelConflictOnNavigate = useCallback(() => {
+    setShowExitToast(false);
+    lastExitBackPressAtRef.current = 0;
+    BackHandler.disarmNativeBackExitWindow();
+    setConflictMatchTargetCourts((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+    setConflictResetNonce((prev) => prev + 1);
+  }, []);
+
   // 다른 메뉴로 이동 시 코트현황의 대기 선수 선택 상태 초기화
   useEffect(() => {
     if (activeTab !== 'courts') {
@@ -2820,28 +2832,37 @@ function OrganizerApp() {
 
 
 
-  // 다른 메뉴(코트 현황 등)에서도 타 코트 중복 선수 표시 중일 때 중복 선수 교체 외의 다른 영역 클릭(터치) 시 취소
+  // 게임목록에서 타 코트 중복 선수 표시 중일 때 다른 페이지·탭 또는 메뉴·모달로 이동하면 즉시 취소
   useEffect(() => {
-    if (activeTab === 'games') return;
-    if (Object.keys(conflictMatchTargetCourts).length === 0) return;
+    const isLeavingGamesOrOpeningMenu =
+      activeTab !== 'games' ||
+      showLoginModal ||
+      showQrModal ||
+      showWorkoutCalendarModal ||
+      showAdminDbModal ||
+      showResetModal ||
+      showGenerateModal ||
+      isFourAmModalOpen ||
+      assignQueueModalCourt !== null ||
+      showCreateCourtConfirmModal;
 
-    const handleGlobalConflictOutsidePointerDown = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
+    if (!isLeavingGamesOrOpeningMenu) return;
 
-      if (target.closest('[data-court-modal="true"]')) return;
-      if (target.closest('[data-keep-conflict-nav="true"]')) return;
-      if (target.closest('[data-conflict-duplicate-player="true"]')) return;
-      if (selectedSwap !== null && target.closest('[data-player-swap-item="true"]')) return;
-
-      setConflictMatchTargetCourts({});
-    };
-
-    document.addEventListener('pointerdown', handleGlobalConflictOutsidePointerDown);
-    return () => {
-      document.removeEventListener('pointerdown', handleGlobalConflictOutsidePointerDown);
-    };
-  }, [activeTab, conflictMatchTargetCourts, selectedSwap]);
+    setConflictMatchTargetCourts((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+    setConflictResetNonce((prev) => prev + 1);
+  }, [
+    activeTab,
+    showLoginModal,
+    showQrModal,
+    showWorkoutCalendarModal,
+    showAdminDbModal,
+    showResetModal,
+    showGenerateModal,
+    isFourAmModalOpen,
+    assignQueueModalCourt,
+    showCreateCourtConfirmModal,
+    viewingWorkoutDate,
+  ]);
 
   // Attended players (excludes players waiting for attendance check with strikethrough)
   const attendedPlayers = useMemo(() => {
@@ -6648,6 +6669,7 @@ function OrganizerApp() {
       saveArchivedPlayersToStorage({});
       setDeviceStorageItem(LOCAL_STORAGE_KEY_OPTIONS, JSON.stringify(resetOptions));
       setDeviceStorageItem(LOCAL_STORAGE_KEY_NAME, defaultMeetupName);
+      clearBulkRegisterDraft();
 
       // 기기 내부 로컬 저장소에 보관된 [전체 회원] 명부는 사라지지 않고 안전하게 유지
       saveMasterMembersToStorage(masterMembers);
@@ -6947,10 +6969,11 @@ function OrganizerApp() {
       deletePreMidnightRecord(todayDateKey, now);
       setWorkoutRecords({ ...nextRecords });
 
-      // 2. 과거 기록 열람 상태 및 임시 Stash 초기화
+      // 2. 과거 기록 열람 상태 및 임시 Stash / 일괄등록 임시저장 초기화
       setViewingWorkoutDate(null);
       saveViewingWorkoutDate(null);
       clearTodayLiveStash();
+      clearBulkRegisterDraft();
 
       // 3. AM 04:00 알림 상태 완료 처리
       const nextFourAmState: FourAmResetState = {
@@ -7597,7 +7620,13 @@ function OrganizerApp() {
 
   const handleNavigateTab = useCallback(
     (nextTab: ActiveTab) => {
-      setShowExitConfirmModal(false);
+      setShowExitToast(false);
+      lastExitBackPressAtRef.current = 0;
+      BackHandler.disarmNativeBackExitWindow();
+      if (nextTab !== 'games') {
+        setConflictMatchTargetCourts((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+        setConflictResetNonce((prev) => prev + 1);
+      }
       setActiveTab((prevTab) => {
         if (prevTab === nextTab) return prevTab;
         if (nextTab === 'courts') {
@@ -7617,7 +7646,6 @@ function OrganizerApp() {
 
   const navigationStateRef = useRef({
     activeTab,
-    showExitConfirmModal,
     appAlertMessage,
     isFourAmModalOpen,
     showWorkoutCalendarModal,
@@ -7635,7 +7663,6 @@ function OrganizerApp() {
   });
   navigationStateRef.current = {
     activeTab,
-    showExitConfirmModal,
     appAlertMessage,
     isFourAmModalOpen,
     showWorkoutCalendarModal,
@@ -7750,17 +7777,35 @@ function OrganizerApp() {
       },
     };
 
+    const DOUBLE_BACK_EXIT_WINDOW_MS = 2200;
+
     const onAndroidBackPress = (): boolean => {
-      if (navigationStateRef.current.showExitConfirmModal) {
-        setShowExitConfirmModal(false);
+      if (navigation.canGoBack() === false) {
+        const now = Date.now();
+        if (
+          lastExitBackPressAtRef.current > 0 &&
+          now - lastExitBackPressAtRef.current <= DOUBLE_BACK_EXIT_WINDOW_MS
+        ) {
+          lastExitBackPressAtRef.current = 0;
+          setShowExitToast(false);
+          voiceAnnouncer.stop();
+          BackHandler.exitApp();
+          return true;
+        }
+        lastExitBackPressAtRef.current = now;
+        setShowExitToast(true);
+        BackHandler.armNativeBackExitWindow(DOUBLE_BACK_EXIT_WINDOW_MS, () => {
+          lastExitBackPressAtRef.current = 0;
+          setShowExitToast(false);
+        });
         return true;
       }
-      if (navigation.canGoBack() === false) {
-        setShowExitConfirmModal(true);
-      } else {
-        navigation.goBack();
-      }
-      return true; // prevent default behavior (exit app)
+
+      lastExitBackPressAtRef.current = 0;
+      setShowExitToast(false);
+      BackHandler.disarmNativeBackExitWindow();
+      navigation.goBack();
+      return true;
     };
 
     const backHandler = BackHandler.addEventListener(
@@ -7768,31 +7813,17 @@ function OrganizerApp() {
       onAndroidBackPress
     );
 
-    return () => backHandler.remove();
+    return () => {
+      BackHandler.disarmNativeBackExitWindow();
+      backHandler.remove();
+    };
   }, []);
 
-  // Top-of-LIFO back interception whenever the in-app alert or exit confirmation modal is visible
+  // Top-of-LIFO back interception whenever the in-app alert is visible
   useBackHandler(() => {
     setAppAlertMessage(null);
     return true;
   }, appAlertMessage !== null);
-
-  useBackHandler(() => {
-    setShowExitConfirmModal(false);
-    return true;
-  }, showExitConfirmModal);
-
-  useEffect(() => {
-    if (!showExitConfirmModal) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setShowExitConfirmModal(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showExitConfirmModal]);
 
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
@@ -7819,6 +7850,7 @@ function OrganizerApp() {
           }
         }}
         onOpenLoginModal={() => setShowLoginModal(true)}
+        onMenuOrPageOpen={handleCancelConflictOnNavigate}
         isLoginOpen={showLoginModal || showAdminDbModal}
         authUser={authUser}
         viewingWorkoutDate={isRegularLoggedIn ? viewingWorkoutDate : null}
@@ -7981,6 +8013,7 @@ function OrganizerApp() {
             conflictPlayerIds={conflictPlayerIds}
             conflictMatchPlayers={conflictMatchPlayers}
             conflictMatchTargetCourts={conflictMatchTargetCourts}
+            conflictResetNonce={conflictResetNonce}
             onClearConflictHighlight={handleClearConflictHighlight}
             onSwapActiveCourtPlayer={handleSelectPlayerForSwap}
             onSwapActiveAndBench={handleSwapActiveAndBench}
@@ -8186,50 +8219,15 @@ function OrganizerApp() {
         </div>
       )}
 
-      {/* App Exit Confirmation Modal (when navigation.canGoBack() === false on hardwareBackPress) */}
-      {showExitConfirmModal && (
+      {/* Double-Back-to-Exit Toast ("종료하시려면 다시 누르세요") */}
+      {showExitToast && (
         <div
-          data-court-modal="true"
-          data-exit-confirm-modal="true"
-          role="dialog"
-          aria-modal="true"
-          aria-label="앱 종료 확인"
-          className="fixed inset-0 z-[160] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
-          onClick={() => setShowExitConfirmModal(false)}
+          role="status"
+          aria-live="polite"
+          data-exit-toast="true"
+          className="fixed bottom-[calc(4.75rem+var(--app-safe-bottom))] left-1/2 -translate-x-1/2 z-[165] px-4 py-2.5 rounded-full bg-slate-900/95 dark:bg-slate-800/95 border border-slate-700/80 text-white text-xs sm:text-sm font-bold shadow-xl backdrop-blur-md whitespace-nowrap pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150"
         >
-          <div
-            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl p-5 w-full max-w-xs shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-150"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="space-y-1.5">
-              <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                MintonMatchMaker
-              </h3>
-              <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 leading-relaxed">
-                앱을 종료하시겠습니까?
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowExitConfirmModal(false)}
-                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer active:scale-95"
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                data-exit-confirm-button="true"
-                onClick={() => {
-                  setShowExitConfirmModal(false);
-                  BackHandler.exitApp();
-                }}
-                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20 transition-all cursor-pointer active:scale-95"
-              >
-                확인
-              </button>
-            </div>
-          </div>
+          종료하시려면 다시 누르세요
         </div>
       )}
 

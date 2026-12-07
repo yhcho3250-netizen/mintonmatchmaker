@@ -28,6 +28,7 @@ import type {
 } from './authStorage';
 import { normalizeMatchOptions } from '../types';
 import { sanitizeMemberIntroFields } from './memberIntro';
+import { sanitizeBulkRegisterDraft } from './bulkRegisterDraftStorage';
 
 export enum OperationType {
   CREATE = 'create',
@@ -1111,6 +1112,16 @@ function workspaceAndSubcollectionsToStorageMap(
     if (ws.todayLiveStash && typeof ws.todayLiveStash === 'object' && Object.keys(ws.todayLiveStash).length > 0) {
       data.minton_matchmaker_today_live_stash_v1 = JSON.stringify(ws.todayLiveStash);
     }
+    if (
+      ws.bulkRegisterDraft &&
+      typeof ws.bulkRegisterDraft === 'object' &&
+      Object.keys(ws.bulkRegisterDraft).length > 0
+    ) {
+      const validDraft = sanitizeBulkRegisterDraft(ws.bulkRegisterDraft);
+      if (validDraft) {
+        data.minton_matchmaker_bulk_register_draft_v1 = JSON.stringify(validDraft);
+      }
+    }
     const uiFlags =
       ws.uiFlags && typeof ws.uiFlags === 'object'
         ? (ws.uiFlags as Record<string, unknown>)
@@ -1126,6 +1137,9 @@ function workspaceAndSubcollectionsToStorageMap(
     }
     if (typeof uiFlags.soundEnabled === 'string') {
       data.minton_matchmaker_sound_enabled_v1 = uiFlags.soundEnabled;
+    }
+    if (uiFlags.themeMode === 'dark' || uiFlags.themeMode === 'night') {
+      data.minton_matchmaker_theme_v1 = uiFlags.themeMode;
     }
   }
 
@@ -1330,6 +1344,21 @@ function buildWorkspaceFieldsFromDataMap(
       : {};
   const fourAmState = safeParseRecordMap(data.minton_matchmaker_four_am_state_v1);
   const todayLiveStash = safeParseRecordMap(data.minton_matchmaker_today_live_stash_v1);
+  let bulkRegisterDraft: Record<string, unknown> = {};
+  if (
+    typeof data.minton_matchmaker_bulk_register_draft_v1 === 'string' &&
+    data.minton_matchmaker_bulk_register_draft_v1.trim().length > 0
+  ) {
+    try {
+      const parsedDraft = JSON.parse(data.minton_matchmaker_bulk_register_draft_v1);
+      const sanitizedDraft = sanitizeBulkRegisterDraft(parsedDraft);
+      if (sanitizedDraft) {
+        bulkRegisterDraft = sanitizedDraft as unknown as Record<string, unknown>;
+      }
+    } catch {
+      bulkRegisterDraft = {};
+    }
+  }
   const meetupName = clampString(data.minton_matchmaker_meetup_name_v1 || '', 120);
   const viewingWorkoutDate = clampString(data.minton_matchmaker_viewing_workout_date_v1 || '', 32);
 
@@ -1345,6 +1374,12 @@ function buildWorkspaceFieldsFromDataMap(
   }
   if (typeof data.minton_matchmaker_sound_enabled_v1 === 'string') {
     uiFlags.soundEnabled = data.minton_matchmaker_sound_enabled_v1;
+  }
+  if (
+    data.minton_matchmaker_theme_v1 === 'dark' ||
+    data.minton_matchmaker_theme_v1 === 'night'
+  ) {
+    uiFlags.themeMode = data.minton_matchmaker_theme_v1;
   }
   if (appInstallUiFlags) {
     if (typeof appInstallUiFlags.appInstalled === 'string') {
@@ -1371,6 +1406,7 @@ function buildWorkspaceFieldsFromDataMap(
     roundHistory,
     archivedPlayers,
     todayLiveStash,
+    bulkRegisterDraft,
   };
 }
 
@@ -1506,6 +1542,7 @@ export async function pushFirestoreUserCloudData(
     roundHistory,
     archivedPlayers,
     todayLiveStash,
+    bulkRegisterDraft,
   } = wsFields;
 
   const nextWorkspaceSig = stableStringify(wsFields);
@@ -1545,6 +1582,7 @@ export async function pushFirestoreUserCloudData(
             roundHistory,
             archivedPlayers,
             todayLiveStash,
+            bulkRegisterDraft,
             updatedAt: serverTimestamp(),
           })
         );
@@ -1567,6 +1605,7 @@ export async function pushFirestoreUserCloudData(
             roundHistory,
             archivedPlayers,
             todayLiveStash,
+            bulkRegisterDraft,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           })
@@ -2850,6 +2889,7 @@ export async function updateFirestoreAdminUserMasterMembers(
         roundHistory: [],
         archivedPlayers: {},
         todayLiveStash: {},
+        bulkRegisterDraft: {},
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });

@@ -15,4 +15,4 @@
 - 코트 입장 안내 음성 자동 재생 지원 (`mediaPlaybackRequiresUserGesture = false`)
 - `.json` 백업 파일 선택/업로드 및 외부 공유 지원
 - `mintonmatchmaker://` 커스텀 스킴 및 HTTPS App Link 인텐트 필터 포함 (`launchMode="singleTask"`)
-- 뒤로가기 키 앱 종료 확인(확인/취소) 알림 및 화면별 단계적 뒤로가기 지원
+- 뒤로가기 키 단계적 화면 복귀 및 홈 화면 2회 종료 안내("종료하시려면 다시 누르세요")

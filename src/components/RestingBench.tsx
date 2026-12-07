@@ -682,7 +682,7 @@ export const RestingBench: React.FC<RestingBenchProps> = React.memo(({
                   )}
                   {courtOffsetInfo && !isResting && !isLesson && !isLastMatchActive && !isLastMatchDone && (
                     <span
-                      className={`text-[9px] font-mono font-semibold transition-all tabular-nums shrink-0 ${
+                      className={`font-sans text-[10px] font-bold transition-all tabular-nums shrink-0 ${
                         courtOffsetInfo.isQueued
                           ? 'text-amber-700 dark:text-amber-300'
                           : 'text-slate-700 dark:text-slate-300'
@@ -706,12 +706,12 @@ export const RestingBench: React.FC<RestingBenchProps> = React.memo(({
               </div>
 
               {/* Bottom Row: Stats & Waiting Time (N분 in red, text only) */}
-              <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-700 dark:text-slate-300 font-mono tabular-nums">
-                <span className="font-medium text-slate-700 dark:text-slate-300">
+              <div className="mt-1.5 flex items-center justify-between font-sans text-[10px] font-bold text-slate-700 dark:text-slate-300 tabular-nums">
+                <span className="font-sans text-[10px] font-bold text-slate-700 dark:text-slate-300">
                   배정 {assignedCount} / 진행 {progressCount}
                 </span>
                 {activeCount === 0 && (
-                  <span className="text-rose-500 font-bold font-mono tabular-nums">
+                  <span className="font-sans text-[10px] font-bold text-rose-500 tabular-nums">
                     {getPlayerWaitingMinutes(
                       player,
                       completedMatches,

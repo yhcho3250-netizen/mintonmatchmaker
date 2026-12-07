@@ -2366,11 +2366,12 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
       <div className="flex flex-col gap-2">
         <form
           onSubmit={handleAddPlayer}
-          className={`p-4 bg-white/60 dark:bg-slate-900/60 rounded-2xl border transition-all flex flex-col md:flex-row items-stretch md:items-center gap-3 ${
+          className={`p-3.5 sm:p-4 bg-white/60 dark:bg-slate-900/60 rounded-2xl border transition-all flex flex-col xl:pointer-fine:flex-row items-stretch xl:pointer-fine:items-center gap-2.5 sm:gap-3 ${
             formNotice ? 'border-amber-500/60 shadow-sm shadow-amber-500/10' : 'border-slate-200 dark:border-slate-800'
           }`}
         >
-          <div className="flex-1">
+          {/* 첫째줄 (태블릿/모바일): 참가자 이름 등록칸 */}
+          <div className="w-full xl:pointer-fine:flex-1 xl:pointer-fine:min-w-[180px]">
             <input
               ref={newPlayerNameInputRef}
               type="text"
@@ -2384,143 +2385,152 @@ export const PlayerManager: React.FC<PlayerManagerProps> = ({
             />
           </div>
 
-          {/* Gender Toggle: 아무것도 선택되지 않은 초기 상태(null) 지원 */}
-          <div className="flex items-center bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-300 dark:border-slate-700 shrink-0">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setGender(gender === 'M' ? null : 'M');
-                if (formNotice) setFormNotice(null);
-              }}
-              className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                gender === 'M'
-                  ? 'bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/40 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              남성
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setGender(gender === 'F' ? null : 'F');
-                if (formNotice) setFormNotice(null);
-              }}
-              className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                gender === 'F'
-                  ? 'bg-pink-500/20 text-pink-600 dark:text-pink-400 border border-pink-500/40 shadow-sm'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              여성
-            </button>
-          </div>
-
-          {/* Tier Selector: 아무것도 선택되지 않은 초기 상태(null) 지원 */}
-          <div className="flex items-center gap-1 shrink-0 overflow-x-auto py-0.5">
-            {(['S', 'A', 'B', 'C', 'D', 'Beginner'] as Tier[]).map((t) => {
-              const isSelected = tier === t;
-              const meta = TIER_LABELS[t];
-              return (
+          {/* 둘째줄 (태블릿): 성별·급수·선수 추가·파트너 컨트롤 */}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center sm:justify-between xl:pointer-fine:justify-start sm:flex-wrap xl:pointer-fine:flex-nowrap gap-2.5 sm:gap-2 md:gap-3 xl:pointer-fine:shrink-0">
+            {/* Left Group: Gender Toggle + Tier Selector */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-2 md:gap-3 min-w-0">
+              {/* Gender Toggle: 아무것도 선택되지 않은 초기 상태(null) 지원 */}
+              <div className="flex items-center bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-300 dark:border-slate-700 shrink-0">
                 <button
-                  key={t}
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setTier(tier === t ? null : t);
+                    setGender(gender === 'M' ? null : 'M');
                     if (formNotice) setFormNotice(null);
                   }}
-                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
-                    isSelected
-                      ? `${meta.bg} ${meta.color} ring-2 ring-emerald-400 shadow-sm`
-                      : 'border-slate-200 dark:border-slate-800 text-slate-500 bg-slate-100 dark:bg-slate-950 hover:text-slate-800 dark:hover:text-slate-300'
+                  className={`px-3 sm:px-2.5 md:px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    gender === 'M'
+                      ? 'bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/40 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
-                  {meta.short}
+                  남성
                 </button>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setGender(gender === 'F' ? null : 'F');
+                    if (formNotice) setFormNotice(null);
+                  }}
+                  className={`px-3 sm:px-2.5 md:px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                    gender === 'F'
+                      ? 'bg-pink-500/20 text-pink-600 dark:text-pink-400 border border-pink-500/40 shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  여성
+                </button>
+              </div>
 
-          {/* Add Submit Button */}
-          {(() => {
-            const normalizedInput = name.trim().toLowerCase();
-            const isTestTrigger =
-              Boolean(onGenerateTestPlayers) &&
-              (normalizedInput === '테스트' || normalizedInput === 'test');
-            return (
+              {/* Tier Selector: 아무것도 선택되지 않은 초기 상태(null) 지원 */}
+              <div className="flex items-center gap-1 shrink-0 overflow-x-auto no-scrollbar py-0.5">
+                {(['S', 'A', 'B', 'C', 'D', 'Beginner'] as Tier[]).map((t) => {
+                  const isSelected = tier === t;
+                  const meta = TIER_LABELS[t];
+                  return (
+                    <button
+                      key={t}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setTier(tier === t ? null : t);
+                        if (formNotice) setFormNotice(null);
+                      }}
+                      className={`px-2.5 sm:px-2 md:px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                        isSelected
+                          ? `${meta.bg} ${meta.color} ring-2 ring-emerald-400 shadow-sm`
+                          : 'border-slate-200 dark:border-slate-800 text-slate-500 bg-slate-100 dark:bg-slate-950 hover:text-slate-800 dark:hover:text-slate-300'
+                      }`}
+                    >
+                      {meta.short}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Group: Add Submit Button + Partner Button */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-2 md:gap-2.5 xl:pointer-fine:gap-3 shrink-0 sm:ml-auto xl:pointer-fine:ml-0">
+              {/* Add Submit Button */}
+              {(() => {
+                const normalizedInput = name.trim().toLowerCase();
+                const isTestTrigger =
+                  Boolean(onGenerateTestPlayers) &&
+                  (normalizedInput === '테스트' || normalizedInput === 'test');
+                return (
+                  <button
+                    type="submit"
+                    onMouseDown={(e) => e.preventDefault()}
+                    className={`px-4 sm:px-3 md:px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      isTestTrigger
+                        ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-sm shadow-amber-500/20'
+                        : 'bg-emerald-400 hover:bg-emerald-300 text-slate-950'
+                    }`}
+                  >
+                    {isTestTrigger ? (
+                      <>
+                        <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+                        <span>테스트 24명 생성</span>
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                        <span>선수 추가</span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
+
+              {/* Partner Button (파트너 버튼) */}
               <button
-                type="submit"
-                onMouseDown={(e) => e.preventDefault()}
-                className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
-                  isTestTrigger
-                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-sm shadow-amber-500/20'
-                    : 'bg-emerald-400 hover:bg-emerald-300 text-slate-950'
+                type="button"
+                data-locked-partner={!isLoggedIn ? 'true' : undefined}
+                aria-disabled={!isLoggedIn}
+                onClick={() => {
+                  if (!isLoggedIn) {
+                    if (onRequireLoginAlert) {
+                      onRequireLoginAlert();
+                    } else {
+                      soundEffects.playScorePoint();
+                    }
+                    return;
+                  }
+                  soundEffects.playScorePoint();
+                  setShowPartnerModal(true);
+                }}
+                className={`px-4 sm:px-3 md:px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 active:scale-95 ${
+                  !isLoggedIn
+                    ? 'bg-slate-200/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-400/60 shadow-sm'
+                    : 'bg-gradient-to-r from-purple-500/20 to-pink-500/20 hover:from-purple-500/30 hover:to-pink-500/30 text-black dark:text-white border border-purple-500/40 shadow-sm shadow-purple-500/15'
                 }`}
+                title={
+                  !isLoggedIn
+                    ? '로그인 후 이용할 수 있습니다.'
+                    : '두 선수를 파트너로 설정 (더 높은 확률로 같은 코트에 배정)'
+                }
               >
-                {isTestTrigger ? (
+                {!isLoggedIn ? (
                   <>
-                    <FlaskConical className="w-3.5 h-3.5" />
-                    <span>테스트 24명 생성</span>
+                    <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <CrossedRacketsIcon className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+                    <span className="text-slate-500 dark:text-slate-400">파트너</span>
                   </>
                 ) : (
                   <>
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>선수 추가</span>
+                    <CrossedRacketsIcon className="w-3.5 h-3.5 text-pink-600 dark:text-pink-400 shrink-0" />
+                    <span className="text-black dark:text-white">파트너</span>
+                    {getUniquePartnerPairs(players).length > 0 && (
+                      <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-purple-500/30 text-black dark:text-white text-[10px] font-mono font-bold">
+                        {getUniquePartnerPairs(players).length}쌍
+                      </span>
+                    )}
                   </>
                 )}
               </button>
-            );
-          })()}
-
-          {/* Partner Button (파트너 버튼) */}
-          <button
-            type="button"
-            data-locked-partner={!isLoggedIn ? 'true' : undefined}
-            aria-disabled={!isLoggedIn}
-            onClick={() => {
-              if (!isLoggedIn) {
-                if (onRequireLoginAlert) {
-                  onRequireLoginAlert();
-                } else {
-                  soundEffects.playScorePoint();
-                }
-                return;
-              }
-              soundEffects.playScorePoint();
-              setShowPartnerModal(true);
-            }}
-            className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0 active:scale-95 ${
-              !isLoggedIn
-                ? 'bg-slate-200/90 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-400/60 shadow-sm'
-                : 'bg-gradient-to-r from-purple-500/20 to-pink-500/20 hover:from-purple-500/30 hover:to-pink-500/30 text-black dark:text-white border border-purple-500/40 shadow-sm shadow-purple-500/15'
-            }`}
-            title={
-              !isLoggedIn
-                ? '로그인 후 이용할 수 있습니다.'
-                : '두 선수를 파트너로 설정 (더 높은 확률로 같은 코트에 배정)'
-            }
-          >
-            {!isLoggedIn ? (
-              <>
-                <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                <CrossedRacketsIcon className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-                <span className="text-slate-500 dark:text-slate-400">파트너</span>
-              </>
-            ) : (
-              <>
-                <CrossedRacketsIcon className="w-3.5 h-3.5 text-pink-600 dark:text-pink-400 shrink-0" />
-                <span className="text-black dark:text-white">파트너</span>
-                {getUniquePartnerPairs(players).length > 0 && (
-                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-purple-500/30 text-black dark:text-white text-[10px] font-mono font-bold">
-                    {getUniquePartnerPairs(players).length}쌍
-                  </span>
-                )}
-              </>
-            )}
-          </button>
+            </div>
+          </div>
         </form>
 
         {/* Inline Warning Notice */}

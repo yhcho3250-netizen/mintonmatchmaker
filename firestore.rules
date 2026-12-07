@@ -76,6 +76,58 @@ service cloud.firestore {
         (listVal.size() == 0 || listVal[0] is map);
     }
 
+    function isBoundedStringList(listVal, maxLen) {
+      return listVal is list &&
+        listVal.size() <= maxLen &&
+        (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isValidBulkRegisterDraft(draft) {
+      return draft is map &&
+        draft.size() <= 15 &&
+        (
+          draft.size() == 0 ||
+          (
+            draft.keys().hasAll(['dateKey', 'sessionDateKey', 'step', 'bulkText', 'updatedAt']) &&
+            draft.keys().hasOnly([
+              'dateKey',
+              'sessionDateKey',
+              'step',
+              'bulkText',
+              'ambiguousGroups',
+              'selectedDuplicateMemberIds',
+              'newMemberDrafts',
+              'accumulatedAddedCount',
+              'accumulatedSkippedNames',
+              'accumulatedRestoredNames',
+              'accumulatedUpdatedConeNames',
+              'stepBannerMessage',
+              'updatedAt'
+            ]) &&
+            draft.dateKey is string &&
+            draft.dateKey.size() == 10 &&
+            draft.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+            draft.sessionDateKey is string &&
+            draft.sessionDateKey.size() == 10 &&
+            draft.sessionDateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+            draft.step is string &&
+            (draft.step == 'input' || draft.step == 'duplicate_select' || draft.step == 'new_members') &&
+            draft.bulkText is string &&
+            draft.bulkText.size() <= 15000 &&
+            draft.updatedAt is number &&
+            draft.updatedAt >= 0 &&
+            (!('ambiguousGroups' in draft) || isBoundedMapList(draft.ambiguousGroups, 100)) &&
+            (!('selectedDuplicateMemberIds' in draft) || (draft.selectedDuplicateMemberIds is map && draft.selectedDuplicateMemberIds.size() <= 100)) &&
+            (!('newMemberDrafts' in draft) || isBoundedMapList(draft.newMemberDrafts, 200)) &&
+            (!('accumulatedAddedCount' in draft) || (draft.accumulatedAddedCount is number && draft.accumulatedAddedCount >= 0 && draft.accumulatedAddedCount <= 1000)) &&
+            (!('accumulatedSkippedNames' in draft) || isBoundedStringList(draft.accumulatedSkippedNames, 300)) &&
+            (!('accumulatedRestoredNames' in draft) || isBoundedStringList(draft.accumulatedRestoredNames, 300)) &&
+            (!('accumulatedUpdatedConeNames' in draft) || isBoundedStringList(draft.accumulatedUpdatedConeNames, 300)) &&
+            (!('stepBannerMessage' in draft) || (draft.stepBannerMessage is string && draft.stepBannerMessage.size() <= 400))
+          )
+        );
+    }
+
     // O(1) raster data-URL prefix check (blocks SVG/HTML/JS URI payloads without regex backtracking)
     function isValidProfileImageDataUrl(val) {
       return val is string &&
@@ -226,6 +278,7 @@ service cloud.firestore {
           'roundHistory',
           'archivedPlayers',
           'todayLiveStash',
+          'bulkRegisterDraft',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -247,6 +300,7 @@ service cloud.firestore {
         isBoundedMapList(data.roundHistory, 200) &&
         data.archivedPlayers is map && data.archivedPlayers.size() <= 2000 &&
         data.todayLiveStash is map && data.todayLiveStash.size() <= 30 &&
+        (!('bulkRegisterDraft' in data) || isValidBulkRegisterDraft(data.bulkRegisterDraft)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -642,6 +696,7 @@ service cloud.firestore {
                 'roundHistory',
                 'archivedPlayers',
                 'todayLiveStash',
+                'bulkRegisterDraft',
                 'updatedAt'
               ])
             )

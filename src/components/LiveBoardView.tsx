@@ -15,10 +15,16 @@ import {
   Volume2,
   Sun,
   Moon,
+  Coffee,
+  GraduationCap,
+  Flag,
+  DoorOpen,
 } from 'lucide-react';
 import {
   TIER_LABELS,
   Tier,
+  Player,
+  CourtMatch,
   formatPlayerDisplayName,
   getNormalizedTurnQueue,
 } from '../types';
@@ -41,6 +47,9 @@ import {
   claimAnnouncementEventForTab,
 } from '../utils/liveAnnouncementSync';
 import { CourtElapsedTimer } from './CourtElapsedTimer';
+import { DragScrollContainer } from './DragScrollContainer';
+import { PartnerDot } from './PartnerDot';
+import { isSpecialMatchTurnReady } from '../utils/matchmaker';
 import { setSystemBarSurface, useAppTheme } from '../utils/themeStorage';
 import { useIsAndroidAppEnvironment } from '../utils/appRuntime';
 import {
@@ -113,7 +122,8 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
     matchId?: string;
     courtNumber?: number;
   } | null>(null);
-  const [showLiveExitConfirm, setShowLiveExitConfirm] = useState(false);
+  const [showLiveExitToast, setShowLiveExitToast] = useState(false);
+  const lastLiveExitBackPressAtRef = useRef<number>(0);
 
   const lastUpdatedAtRef = useRef<number>(0);
   const pendingBlockedEventRef = useRef<LiveCourtAnnouncementEvent | null>(null);
@@ -133,7 +143,7 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
     headerRef: liveHeaderRef,
     scrollContainerRef: isPreview ? liveRootRef : undefined,
     resetKey: `${activeTab}:${snapshot?.viewingWorkoutDate ?? ''}:${isPreview ? 'preview' : 'live'}`,
-    forceVisible: showLiveExitConfirm,
+    forceVisible: showLiveExitToast,
     cssHeightVarName: '--live-header-visible-height',
     cssVarTargetRef: liveRootRef,
     onHiddenChange: (hidden) => {
@@ -145,14 +155,23 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
     setSystemBarSurface('default');
     return () => {
       setSystemBarSurface('default');
+      if (!isPreview) {
+        BackHandler.disarmNativeBackExitWindow();
+      }
     };
-  }, []);
+  }, [isPreview]);
+
+  useEffect(() => {
+    if (activeTab !== 'courts') {
+      lastLiveExitBackPressAtRef.current = 0;
+      setShowLiveExitToast(false);
+      if (!isPreview) {
+        BackHandler.disarmNativeBackExitWindow();
+      }
+    }
+  }, [activeTab, isPreview]);
 
   useBackHandler(() => {
-    if (showLiveExitConfirm) {
-      setShowLiveExitConfirm(false);
-      return true;
-    }
     if (playerSearch.trim() && activeTab === 'players') {
       setPlayerSearch('');
       return true;
@@ -169,26 +188,28 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
       onClosePreview();
       return true;
     }
-    setShowLiveExitConfirm(true);
+
+    const DOUBLE_BACK_EXIT_WINDOW_MS = 2200;
+    const now = Date.now();
+    if (
+      lastLiveExitBackPressAtRef.current > 0 &&
+      now - lastLiveExitBackPressAtRef.current <= DOUBLE_BACK_EXIT_WINDOW_MS
+    ) {
+      lastLiveExitBackPressAtRef.current = 0;
+      setShowLiveExitToast(false);
+      voiceAnnouncer.stop();
+      BackHandler.exitApp();
+      return true;
+    }
+
+    lastLiveExitBackPressAtRef.current = now;
+    setShowLiveExitToast(true);
+    BackHandler.armNativeBackExitWindow(DOUBLE_BACK_EXIT_WINDOW_MS, () => {
+      lastLiveExitBackPressAtRef.current = 0;
+      setShowLiveExitToast(false);
+    });
     return true;
   }, true);
-
-  useBackHandler(() => {
-    setShowLiveExitConfirm(false);
-    return true;
-  }, showLiveExitConfirm);
-
-  useEffect(() => {
-    if (!showLiveExitConfirm) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setShowLiveExitConfirm(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showLiveExitConfirm]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -638,6 +659,19 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
     };
   }, [shareCode, isPreview]);
 
+  const fullPlayersMap = useMemo(() => {
+    const map: Record<string, LiveBoardPlayer> = {};
+    if (!snapshot) return map;
+    (snapshot.players || []).forEach((p) => {
+      if (p?.id) map[p.id] = p;
+    });
+    return map;
+  }, [snapshot]);
+
+  const snapshotPlayersAsPlayers = useMemo(() => {
+    return (snapshot?.players || []) as unknown as Player[];
+  }, [snapshot]);
+
   const playersMap = useMemo(() => {
     const map: Record<string, LiveBoardPlayerSnapshot & { gamesPlayed?: number }> = {};
     if (!snapshot) return map;
@@ -855,12 +889,92 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
     );
   };
 
+  // 앱 메인 게임목록(GameListView)의 대기열 선수칸(renderPlayerPill)과 동일한 디자인
+  const renderQueuedPlayerPill = (
+    playerId: string,
+    matchSnapshots?: Record<string, LiveBoardPlayerSnapshot>
+  ) => {
+    if (!playerId) return <span className="text-slate-500 text-xs">미배정</span>;
+    const fullPlayer = fullPlayersMap[playerId];
+    const p = resolvePlayer(playerId, matchSnapshots);
+    const tierMeta = getTierMeta(p.tier);
+    const isCompletedExit = fullPlayer ? isLivePlayerExited(fullPlayer) : false;
+
+    return (
+      <div
+        className={`inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-lg text-xs text-slate-800 dark:text-slate-200 transition-all shrink-0 ${
+          isCompletedExit
+            ? 'bg-white/90 dark:bg-slate-900/90 border border-slate-400/60 ring-1 ring-slate-400/30 animate-subtle-gray-glow'
+            : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800'
+        }`}
+      >
+        <span
+          className={`font-bold whitespace-nowrap ${
+            isCompletedExit
+              ? 'text-slate-700 dark:text-slate-300'
+              : p.gender === 'M'
+              ? 'text-blue-600 dark:text-blue-400'
+              : 'text-pink-600 dark:text-pink-400'
+          }`}
+        >
+          {p.name}
+        </span>
+        {fullPlayer && (
+          <PartnerDot
+            player={fullPlayer as unknown as Player}
+            allPlayers={snapshotPlayersAsPlayers}
+            size="xs"
+          />
+        )}
+        <span className={`text-[10px] font-bold shrink-0 ${tierMeta.color}`}>
+          {tierMeta.short.replace(/조$/, '')}
+        </span>
+        {fullPlayer?.specialStatus === 'resting' && (
+          <span
+            title="휴식중"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-400/60 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.5)] shrink-0"
+          >
+            <Coffee className="w-2.5 h-2.5 text-amber-700 dark:text-amber-300" />
+          </span>
+        )}
+        {fullPlayer?.specialStatus === 'lesson' && (
+          <span
+            title="레슨중"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 border border-indigo-400/60 animate-pulse shadow-[0_0_8px_rgba(129,140,248,0.5)] shrink-0"
+          >
+            <GraduationCap className="w-2.5 h-2.5 text-indigo-700 dark:text-indigo-300" />
+          </span>
+        )}
+        {fullPlayer?.specialStatus === 'last_match' && !isCompletedExit && (
+          <span
+            title="마지막판!"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-400/60 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.5)] shrink-0"
+          >
+            <Flag className="w-2.5 h-2.5 text-rose-700 dark:text-rose-300" />
+          </span>
+        )}
+        {isCompletedExit && (
+          <span
+            title="퇴장(마지막판 완료)"
+            className="inline-flex items-center justify-center p-0.5 rounded bg-slate-100/90 dark:bg-slate-800/90 text-slate-800 dark:text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
+          >
+            <DoorOpen className="w-2.5 h-2.5 text-slate-800 dark:text-slate-200" />
+          </span>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       ref={liveRootRef}
       className={`${
         isPreview ? 'fixed inset-0 z-[70] overflow-y-auto' : 'min-h-screen'
-      } bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans select-none`}
+      } ${
+        isLoading && !snapshot
+          ? 'bg-white dark:bg-slate-950'
+          : 'bg-slate-100 dark:bg-slate-950'
+      } text-slate-900 dark:text-slate-100 flex flex-col font-sans select-none`}
     >
       {/* Edge-to-Edge Status Bar Atmospheric Frosted Veil */}
       <div className="app-status-bar-veil" aria-hidden="true" />
@@ -1007,7 +1121,7 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
             <img
               src="/assets/aistudio/MMM_loding_727adbc1.png"
               alt="MintonMatchMaker"
-              className="w-[200px] sm:w-[230px] max-w-[60vw] h-auto object-contain select-none pointer-events-none"
+              className="w-[min(62vw,240px)] max-w-[240px] h-auto object-contain select-none pointer-events-none"
             />
           </div>
         ) : errorMsg ? (
@@ -1099,32 +1213,54 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
                           )}
                           {/* Court Header */}
                           <div className="relative z-20 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="text-sm font-black text-slate-900 dark:text-white truncate">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span className="text-sm font-black text-slate-900 dark:text-white truncate shrink-0 max-w-[55%]">
                                 {court.name}
                               </span>
-                              {activeCone && (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-black shrink-0 ${
-                                    activeCone.color === 'red'
-                                      ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/40'
-                                      : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-600'
-                                  }`}
+                              {normalizedCones.length > 0 && (
+                                <div
+                                  className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1 px-1 min-w-0"
+                                  title={
+                                    activeCone?.color === 'red'
+                                      ? '현재 우리클럽 차례'
+                                      : activeCone?.color === 'gray'
+                                      ? '현재 타클럽 차례'
+                                      : '코트 차례 순서'
+                                  }
                                 >
-                                  {activeCone.color === 'red' ? '우리클럽' : '타클럽'}
-                                </span>
+                                  {normalizedCones.map((cn, idx) => (
+                                    <span
+                                      key={cn.id || idx}
+                                      title={
+                                        idx === 0
+                                          ? cn.color === 'red'
+                                            ? '현재 차례: 우리클럽'
+                                            : '현재 차례: 타클럽'
+                                          : cn.color === 'red'
+                                          ? '대기 차례: 우리클럽'
+                                          : '대기 차례: 타클럽'
+                                      }
+                                      className={`w-3 h-3 rounded-full border shrink-0 ${
+                                        cn.color === 'red'
+                                          ? 'bg-rose-500 border-rose-300'
+                                          : 'bg-slate-500 border-slate-300'
+                                      } ${idx === 0 ? 'ring-2 ring-amber-400 scale-110' : 'opacity-60'}`}
+                                    />
+                                  ))}
+                                </div>
                               )}
                             </div>
 
                             {match ? (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-black font-mono shrink-0">
-                                <Clock className="w-3 h-3" />
+                                <Clock className="w-3 h-3 shrink-0" />
                                 <CourtElapsedTimer
                                   startedAt={match.startedAt}
                                   resetKey={`live_${match.id}`}
                                   isCompleted={match.status === 'completed'}
                                   completedAt={match.completedAt}
                                   variant="emerald"
+                                  plain
                                 />
                               </span>
                             ) : (
@@ -1133,22 +1269,6 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
                               </span>
                             )}
                           </div>
-
-                          {/* Cone Queue Dots */}
-                          {normalizedCones.length > 0 && (
-                            <div className="relative z-20 flex items-center gap-1 flex-wrap">
-                              {normalizedCones.map((cn, idx) => (
-                                <span
-                                  key={cn.id || idx}
-                                  className={`w-3 h-3 rounded-full border ${
-                                    cn.color === 'red'
-                                      ? 'bg-rose-500 border-rose-300'
-                                      : 'bg-slate-500 border-slate-300'
-                                  } ${idx === 0 ? 'ring-2 ring-amber-400 scale-110' : 'opacity-60'}`}
-                                />
-                              ))}
-                            </div>
-                          )}
 
                           {/* Active Match Players (Single Row, No VS) */}
                           {match ? (
@@ -1201,7 +1321,7 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
                               {tierMeta.short}
                             </span>
                             {qOrder !== undefined && (
-                              <span className="text-[9.5px] font-black text-amber-700 dark:text-amber-300">
+                              <span className="font-sans text-[10px] font-bold text-amber-700 dark:text-amber-300 tabular-nums">
                                 대기{qOrder}
                               </span>
                             )}
@@ -1223,37 +1343,67 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
                     현재 대기 중인 게임 목록이 없습니다.
                   </div>
                 ) : (
-                  snapshot.queuedMatches.map((match, idx) => (
-                    <div
-                      key={match.id}
-                      className={`rounded-2xl border p-2 sm:p-2.5 space-y-1.5 ${
-                        match.isSpecialMatch
-                          ? 'bg-white dark:bg-slate-900 border-violet-500/45'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-                      }`}
-                    >
-                      {match.isSpecialMatch && (
-                        <div className="flex items-center gap-1.5 pl-6">
-                          <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-violet-500/20 border border-violet-500/40 text-violet-700 dark:text-violet-300 text-[10px] font-black">
-                            <Sparkles className="w-3 h-3" />
-                            스페셜
-                          </span>
-                        </div>
-                      )}
+                  snapshot.queuedMatches.map((match, idx) => {
+                    const isSpecial = Boolean(match.isSpecialMatch);
+                    const isSpecialReady = isSpecial
+                      ? isSpecialMatchTurnReady(
+                          match as unknown as CourtMatch,
+                          snapshotPlayersAsPlayers,
+                          snapshot.activeMatches as unknown as CourtMatch[],
+                          snapshot.queuedMatches as unknown as CourtMatch[]
+                        )
+                      : false;
 
-                      <div className="flex items-center gap-1.5">
-                        <span className="w-5 text-center text-xs font-black font-mono text-amber-700 dark:text-amber-300 shrink-0">
-                          {idx + 1}
-                        </span>
-                        <div className="grid grid-cols-4 items-stretch gap-1 flex-1 min-w-0">
-                          {renderPlayerChip(match.teamA.player1Id, match.playerSnapshots, true, true)}
-                          {renderPlayerChip(match.teamA.player2Id, match.playerSnapshots, true, true)}
-                          {renderPlayerChip(match.teamB.player1Id, match.playerSnapshots, true, true)}
-                          {renderPlayerChip(match.teamB.player2Id, match.playerSnapshots, true, true)}
+                    return (
+                      <div
+                        key={match.id}
+                        className={`px-2.5 py-2 sm:p-3 rounded-xl border transition-all flex flex-nowrap items-center justify-between gap-1.5 sm:gap-2.5 select-none ${
+                          isSpecial && isSpecialReady
+                            ? 'animate-rainbow-aurora-card'
+                            : isSpecial
+                            ? 'border-indigo-500/40 bg-white/75 dark:bg-slate-900/75'
+                            : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80'
+                        }`}
+                      >
+                        {/* Left: Order Number or Special Badge (앱 메인 게임목록과 동일한 순서 번호 색상/스타일) */}
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isSpecial ? (
+                            isSpecialReady ? (
+                              <span
+                                className="min-w-7 h-6 -ml-1 px-1 flex items-center justify-center gap-0.5 text-xs font-mono font-black text-amber-900 dark:text-amber-200 shrink-0"
+                                title={`스페셜 게임 대기 ${idx + 1}번 (출전 차례 도착)`}
+                              >
+                                <Sparkles className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 animate-spin shrink-0" />
+                                <span>{idx + 1}</span>
+                              </span>
+                            ) : (
+                              <span
+                                className="p-1 sm:p-1.5 -ml-1 flex items-center justify-center shrink-0"
+                                title="스페셜 게임 (출전 차례 대기 중)"
+                              >
+                                <Sparkles className="w-4 h-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                              </span>
+                            )
+                          ) : (
+                            <span
+                              className="w-7 h-6 -ml-1 flex items-center justify-center text-xs font-mono font-bold border border-transparent rounded text-slate-500 dark:text-slate-400 shrink-0"
+                              title={`대기 ${idx + 1}번`}
+                            >
+                              {idx + 1}
+                            </span>
+                          )}
                         </div>
+
+                        {/* Middle: 4 Players in 1 single line (앱 메인 게임목록 선수칸과 동일) */}
+                        <DragScrollContainer className="flex-1 min-w-0 flex items-center gap-1 sm:gap-1.5 py-0.5 px-0.5 max-w-full">
+                          {renderQueuedPlayerPill(match.teamA.player1Id, match.playerSnapshots)}
+                          {renderQueuedPlayerPill(match.teamA.player2Id, match.playerSnapshots)}
+                          {renderQueuedPlayerPill(match.teamB.player1Id, match.playerSnapshots)}
+                          {renderQueuedPlayerPill(match.teamB.player2Id, match.playerSnapshots)}
+                        </DragScrollContainer>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1609,50 +1759,15 @@ export const LiveBoardView: React.FC<LiveBoardViewProps> = ({
         </div>
       </nav>
 
-      {/* Exit Confirmation Modal for Standalone Live Board */}
-      {showLiveExitConfirm && (
+      {/* Double-Back-to-Exit Toast for Standalone Live Board */}
+      {showLiveExitToast && (
         <div
-          data-court-modal="true"
-          data-exit-confirm-modal="true"
-          role="dialog"
-          aria-modal="true"
-          aria-label="앱 종료 확인"
-          className="fixed inset-0 z-[150] flex items-center justify-center p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150"
-          onClick={() => setShowLiveExitConfirm(false)}
+          role="status"
+          aria-live="polite"
+          data-exit-toast="true"
+          className="fixed bottom-[calc(4.75rem+var(--app-safe-bottom))] left-1/2 -translate-x-1/2 z-[165] px-4 py-2.5 rounded-full bg-slate-900/95 dark:bg-slate-800/95 border border-slate-700/80 text-white text-xs sm:text-sm font-bold shadow-xl backdrop-blur-md whitespace-nowrap pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150"
         >
-          <div
-            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl p-5 w-full max-w-xs shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-150"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="space-y-1.5">
-              <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                MintonMatchMaker
-              </h3>
-              <p className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 leading-relaxed">
-                앱을 종료하시겠습니까?
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowLiveExitConfirm(false)}
-                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer active:scale-95"
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                data-exit-confirm-button="true"
-                onClick={() => {
-                  setShowLiveExitConfirm(false);
-                  BackHandler.exitApp();
-                }}
-                className="flex-1 py-2.5 px-3 text-xs sm:text-sm font-bold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20 transition-all cursor-pointer active:scale-95"
-              >
-                확인
-              </button>
-            </div>
-          </div>
+          종료하시려면 다시 누르세요
         </div>
       )}
     </div>

@@ -14,11 +14,12 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="MintonMatchMaker" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=mmm-loding-2" />
-    <link rel="apple-touch-startup-image" href="/pwa-maskable-512x512.png?v=mmm-loding-2" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=mmm-loding-3" />
+    <link rel="apple-touch-startup-image" href="/pwa-maskable-512x512.png?v=mmm-loding-3" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
-    <link rel="preload" as="image" href="/assets/aistudio/MMM_loding_727adbc1.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preload" as="image" href="/assets/aistudio/MMM_loding_727adbc1.png" fetchpriority="high" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -33,12 +34,15 @@
         padding: 24px;
         background-color: #ffffff;
         opacity: 1;
-        transition: opacity 260ms ease-out;
+        transition: opacity 200ms ease-out;
         user-select: none;
         -webkit-user-select: none;
       }
       html.dark #app-launch-splash {
         background-color: #020617;
+      }
+      html.native-apk-splash #app-launch-splash {
+        display: none !important;
       }
       #app-launch-splash img {
         width: min(62vw, 240px);
@@ -53,13 +57,48 @@
       (function () {
         window.__appLaunchSplashShownAt = Date.now();
         try {
-          var saved = localStorage.getItem('minton_matchmaker_theme_v1');
+          var saved = null;
+          try {
+            saved = localStorage.getItem('minton_matchmaker_theme_v1');
+          } catch (storageReadErr) {
+            saved = null;
+          }
+          if (saved !== 'night' && saved !== 'dark' && window.AndroidBridge && typeof window.AndroidBridge.getSavedThemeMode === 'function') {
+            try {
+              var nativeMode = window.AndroidBridge.getSavedThemeMode();
+              if (nativeMode === 'night' || nativeMode === 'dark') {
+                saved = nativeMode;
+                try {
+                  localStorage.setItem('minton_matchmaker_theme_v1', nativeMode);
+                } catch (storageWriteErr) {
+                  // ignore
+                }
+              }
+            } catch (nativeThemeErr) {
+              // ignore
+            }
+          }
+          if (saved !== 'night' && saved !== 'dark' && typeof document.cookie === 'string') {
+            var cookieMatch = document.cookie.match(/(?:^|;\s*)minton_theme=(night|dark)(?:;|$)/i);
+            if (cookieMatch) {
+              saved = cookieMatch[1].toLowerCase() === 'night' ? 'night' : 'dark';
+              try {
+                localStorage.setItem('minton_matchmaker_theme_v1', saved);
+              } catch (cookieSyncErr) {
+                // ignore
+              }
+            }
+          }
           var mode = saved === 'night' ? 'night' : 'dark';
           var isDark = mode === 'dark';
           var root = document.documentElement;
           var barColor = isDark ? '#020617' : '#f8fafc';
+          var splashBarColor = isDark ? '#020617' : '#ffffff';
           var navColor = isDark ? '#020617' : '#f1f5f9';
           var pageBg = isDark ? '#020617' : '#f1f5f9';
+          var isNativeApkSplash = Boolean(
+            window.AndroidBridge && typeof window.AndroidBridge.notifyAppReady === 'function'
+          );
           if (isDark) {
             root.classList.add('dark');
             root.style.colorScheme = 'dark';
@@ -67,15 +106,42 @@
             root.classList.remove('dark');
             root.style.colorScheme = 'light';
           }
-          root.style.backgroundColor = pageBg;
+          root.style.backgroundColor = isNativeApkSplash ? pageBg : splashBarColor;
           root.style.setProperty('--app-status-bar-color', barColor);
           root.style.setProperty('--app-nav-bar-color', navColor);
           root.dataset.theme = mode;
+          try {
+            var cookieSecure = window.location && window.location.protocol === 'https:' ? '; Secure' : '';
+            document.cookie = 'minton_theme=' + mode + '; path=/; max-age=31536000; SameSite=Lax' + cookieSecure;
+          } catch (cookieErr) {
+            // ignore
+          }
+          var syncManifestHref = function () {
+            try {
+              var manifestHref = '/manifest.webmanifest?theme=' + mode;
+              var link = document.querySelector('link[rel="manifest"]');
+              if (!link) {
+                link = document.createElement('link');
+                link.setAttribute('rel', 'manifest');
+                document.head.appendChild(link);
+              }
+              if (link.getAttribute('href') !== manifestHref) {
+                link.setAttribute('href', manifestHref);
+              }
+            } catch (manifestErr) {
+              // ignore
+            }
+          };
+          syncManifestHref();
+          document.addEventListener('DOMContentLoaded', syncManifestHref, { once: true });
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', barColor);
+          if (meta) meta.setAttribute('content', splashBarColor);
           var appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
           if (appleMeta) appleMeta.setAttribute('content', isDark ? 'black-translucent' : 'default');
           if (window.AndroidBridge) {
+            if (isNativeApkSplash) {
+              root.classList.add('native-apk-splash');
+            }
             if (typeof window.AndroidBridge.getSystemInsetsJson === 'function') {
               try {
                 var rawInsets = window.AndroidBridge.getSystemInsetsJson();

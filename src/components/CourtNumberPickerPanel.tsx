@@ -98,7 +98,7 @@ export const CourtNumberPickerPanel: React.FC<CourtNumberPickerPanelProps> = ({
         onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-label="사용하는 코트 번호 선택"
-        className="absolute inset-x-0 top-[42px] bottom-0 z-30 overflow-y-auto p-2.5 sm:p-3 bg-slate-50/97 dark:bg-slate-950/97 backdrop-blur-md flex flex-col justify-between gap-2 animate-in fade-in duration-150 rounded-b-2xl border-t border-slate-200 dark:border-slate-800"
+        className="absolute inset-x-0 top-[42px] bottom-0 z-30 overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden p-2.5 sm:p-3 bg-slate-50/97 dark:bg-slate-950/97 backdrop-blur-md flex flex-col justify-between gap-2 animate-in fade-in duration-150 rounded-b-2xl border-t border-slate-200 dark:border-slate-800"
       >
         {/* Header row */}
         <div className="flex items-center justify-between gap-2 shrink-0 px-0.5">

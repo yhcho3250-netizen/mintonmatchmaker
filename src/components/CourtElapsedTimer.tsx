@@ -44,6 +44,8 @@ interface CourtElapsedTimerProps {
   completedAt?: number;
   /** Visual variant for active court vs other-club court vs idle. */
   variant?: 'emerald' | 'slate';
+  /** Render plain time text without outer box/border/background (for embedding inside an existing badge). */
+  plain?: boolean;
   /** Extra classes */
   className?: string;
   title?: string;
@@ -60,6 +62,7 @@ export const CourtElapsedTimer: React.FC<CourtElapsedTimerProps> = React.memo(({
   isCompleted = false,
   completedAt,
   variant = 'emerald',
+  plain = false,
   className = '',
   title = '현재 코트 경기 진행 시간',
 }) => {
@@ -122,6 +125,18 @@ export const CourtElapsedTimer: React.FC<CourtElapsedTimerProps> = React.memo(({
       : isCompleted
       ? 'bg-slate-200/80 dark:bg-slate-800/80 border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
       : 'bg-emerald-500/10 dark:bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300';
+
+  if (plain) {
+    return (
+      <span
+        title={title}
+        aria-label={`${title} ${formatElapsedTime(elapsedSeconds)}`}
+        className={`font-mono font-black tabular-nums tracking-tight leading-none shrink-0 select-none ${className}`}
+      >
+        {formatElapsedTime(elapsedSeconds)}
+      </span>
+    );
+  }
 
   return (
     <span

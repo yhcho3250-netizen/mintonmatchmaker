@@ -27,6 +27,7 @@ interface HeaderProps {
   onOpenWorkoutCalendar?: () => void;
   onOpenQrModal?: () => void;
   onOpenLoginModal?: () => void;
+  onMenuOrPageOpen?: () => void;
   isLoginOpen?: boolean;
   authUser?: AuthUser | null;
   viewingWorkoutDate?: string | null;
@@ -43,6 +44,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenWorkoutCalendar,
   onOpenQrModal,
   onOpenLoginModal,
+  onMenuOrPageOpen,
   isLoginOpen,
   authUser,
   viewingWorkoutDate,
@@ -147,6 +149,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleInstallApp = async () => {
     soundEffects.playRacketHit();
+    onMenuOrPageOpen?.();
     if (isInstallable) {
       await install();
       return;
@@ -157,6 +160,9 @@ export const Header: React.FC<HeaderProps> = ({
   const handleSelectTab = (tab: ActiveTab) => {
     soundEffects.playRacketHit();
     revealHeader(true);
+    if (tab !== 'games') {
+      onMenuOrPageOpen?.();
+    }
     onTabChange(tab);
   };
 
@@ -194,6 +200,7 @@ export const Header: React.FC<HeaderProps> = ({
               type="button"
               onClick={() => {
                 soundEffects.playRacketHit();
+                onMenuOrPageOpen?.();
                 setIsSettingsSheetOpen(true);
               }}
               title="설정"
@@ -221,7 +228,10 @@ export const Header: React.FC<HeaderProps> = ({
         onToggleFullscreen={handleToggleFullscreen}
         themeMode={themeMode}
         onChangeThemeMode={setThemeMode}
-        onOpenGuideModal={() => setShowGuideModal(true)}
+        onOpenGuideModal={() => {
+          onMenuOrPageOpen?.();
+          setShowGuideModal(true);
+        }}
         showInstallApp={!isInstalled}
         isInstallable={isInstallable}
         onInstallApp={handleInstallApp}
@@ -251,7 +261,6 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="app-bottom-bar-row max-w-7xl mx-auto grid grid-cols-5 items-center h-[52px] sm:h-[58px] px-1 sm:px-4">
           <button
             type="button"
-            data-keep-conflict-nav="true"
             onClick={() => handleSelectTab('courts')}
             aria-label="코트 현황"
             aria-current={activeTab === 'courts' && !isLoginOpen ? 'page' : undefined}
@@ -287,7 +296,6 @@ export const Header: React.FC<HeaderProps> = ({
 
           <button
             type="button"
-            data-keep-conflict-nav="true"
             onClick={() => handleSelectTab('games')}
             aria-label="게임 목록"
             aria-current={activeTab === 'games' && !isLoginOpen ? 'page' : undefined}
@@ -388,6 +396,7 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={() => {
               soundEffects.playRacketHit();
+              onMenuOrPageOpen?.();
               onOpenLoginModal?.();
             }}
             aria-label={authUser ? `${authUser.nickname || authUser.displayName} 프로필` : '로그인'}

@@ -21,10 +21,6 @@ import {
   RotateCcw,
   Settings2,
   Trash2,
-  Coffee,
-  GraduationCap,
-  Flag,
-  DoorOpen,
 } from 'lucide-react';
 import { soundEffects } from '../utils/audio';
 import { generateSingleCourtMatch, isSpecialMatchTurnReady } from '../utils/matchmaker';
@@ -33,7 +29,7 @@ import { CourtTitleBadge } from './CourtTitleBadge';
 import { CourtNumberPickerPanel } from './CourtNumberPickerPanel';
 import { HeaderConeScroll } from './HeaderConeScroll';
 import { DragScrollContainer } from './DragScrollContainer';
-import { PartnerDot } from './PartnerDot';
+import { AssignQueueMatchPlayersRow } from './AssignQueuePlayerPill';
 import { useBackHandler } from '../utils/backHandler';
 
 interface EmptyCourtCardProps {
@@ -601,13 +597,13 @@ export const EmptyCourtCard: React.FC<EmptyCourtCardProps> = React.memo(({
             e.stopPropagation();
             setIsTouched(false);
           }}
-          className="absolute inset-0 z-20 p-4 bg-slate-100/92 dark:bg-slate-950/92 backdrop-blur-sm flex flex-col items-center justify-center animate-in fade-in duration-150 pointer-events-auto"
+          className="absolute inset-0 z-20 p-3 sm:p-4 bg-slate-100/92 dark:bg-slate-950/92 backdrop-blur-sm flex flex-col items-center justify-center animate-in fade-in duration-150 pointer-events-auto"
         >
           {isFirstDeployableSpecial && readySpecialMatch ? (
             /* 스페셜 게임이 대기열의 현재 입장할 순서(1순위)에 도달했을 때: 무지개 오로라 애니메이션 배너 + '스페셜 경기 즉시 투입' 버튼 표시 */
             <div
               onClick={(e) => e.stopPropagation()}
-              className={`w-full max-w-sm animate-rainbow-aurora-card rounded-xl p-3 text-left space-y-2 transition-all ${
+              className={`w-full max-w-md animate-rainbow-aurora-card rounded-xl p-3 text-left space-y-2 transition-all ${
                 isHovered || isButtonInteractable ? 'pointer-events-auto' : 'pointer-events-none'
               }`}
             >
@@ -621,64 +617,23 @@ export const EmptyCourtCard: React.FC<EmptyCourtCardProps> = React.memo(({
                 </span>
               </div>
 
-              <div className="text-xs text-slate-700 dark:text-slate-300 flex items-center justify-center flex-wrap gap-1 sm:gap-1.5 py-0.5 w-full mx-auto">
-                {[
-                  getPlayer(readySpecialMatch.teamA.player1Id),
-                  getPlayer(readySpecialMatch.teamA.player2Id),
-                  getPlayer(readySpecialMatch.teamB.player1Id),
-                  getPlayer(readySpecialMatch.teamB.player2Id),
-                ].map((p, idx) => {
-                  if (!p) return null;
-                  const isLastDone = isPlayerLastMatchCompleted(p);
-                  const isLastActive = p.specialStatus === 'last_match' && !isLastDone;
-                  const isDuplicate = isPlayerActiveOnOtherCourt(p.id);
-
-                  return (
-                    <React.Fragment key={p.id || idx}>
-                      {idx > 0 && (
-                        <span className="text-white/60 text-xs font-bold shrink-0 mx-0.5">•</span>
-                      )}
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[11px] font-bold flex items-center gap-1 transition-all shrink-0 ${
-                          isDuplicate
-                            ? 'bg-orange-100/95 dark:bg-orange-950/90 border-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.3)] dark:shadow-[0_0_10px_rgba(249,115,22,0.5)] ring-1 ring-orange-400/75 dark:ring-orange-400/80 animate-pulse'
-                            : 'bg-slate-100/90 dark:bg-slate-950/90 border-white/25'
-                        }`}
-                        title={
-                          isDuplicate
-                            ? `${p.name} (현재 다른 코트에 배정되어 진행 중입니다)`
-                            : p.name
-                        }
-                      >
-                        <span
-                          className={
-                            isLastDone
-                              ? 'text-slate-500 dark:text-slate-400'
-                              : p.gender === 'M'
-                              ? 'text-blue-600 dark:text-blue-400'
-                              : 'text-pink-600 dark:text-pink-400'
-                          }
-                        >
-                          {p.name}
-                        </span>
-                        <PartnerDot player={p} allPlayers={resolvedAllPlayers} size="xs" />
-                        {p.specialStatus === 'resting' && (
-                          <Coffee className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 animate-pulse shrink-0" />
-                        )}
-                        {p.specialStatus === 'lesson' && (
-                          <GraduationCap className="w-2.5 h-2.5 text-indigo-600 dark:text-indigo-400 animate-pulse shrink-0" />
-                        )}
-                        {isLastActive && (
-                          <Flag className="w-2.5 h-2.5 text-rose-600 dark:text-rose-400 animate-pulse shrink-0" />
-                        )}
-                        {isLastDone && (
-                          <DoorOpen className="w-2.5 h-2.5 text-slate-700 dark:text-slate-300 shrink-0" />
-                        )}
-                      </span>
-                    </React.Fragment>
-                  );
+              <AssignQueueMatchPlayersRow
+                isSpecial
+                allPlayers={resolvedAllPlayers}
+                players={[
+                  readySpecialMatch.teamA.player1Id,
+                  readySpecialMatch.teamA.player2Id,
+                  readySpecialMatch.teamB.player1Id,
+                  readySpecialMatch.teamB.player2Id,
+                ].map((playerId, idx) => {
+                  const p = getPlayer(playerId);
+                  return {
+                    key: p?.id || playerId || String(idx),
+                    player: p,
+                    isDuplicate: p ? isPlayerActiveOnOtherCourt(p.id) : false,
+                  };
                 })}
-              </div>
+              />
 
               <button
                 type="button"
@@ -713,7 +668,7 @@ export const EmptyCourtCard: React.FC<EmptyCourtCardProps> = React.memo(({
             /* 일반 대기 1순위 경기가 있을 때 */
             <div
               onClick={(e) => e.stopPropagation()}
-              className={`w-full max-w-sm bg-white dark:bg-slate-900 border border-amber-500/40 rounded-xl p-3 text-left space-y-2 shadow-2xl transition-all ${
+              className={`w-full max-w-md bg-white dark:bg-slate-900 border border-amber-500/40 rounded-xl p-3 text-left space-y-2 shadow-2xl transition-all ${
                 isHovered || isButtonInteractable ? 'pointer-events-auto' : 'pointer-events-none'
               }`}
             >
@@ -727,66 +682,22 @@ export const EmptyCourtCard: React.FC<EmptyCourtCardProps> = React.memo(({
                 </span>
               </div>
 
-              <div className="text-xs text-slate-700 dark:text-slate-300 flex items-center justify-center flex-wrap gap-1 sm:gap-1.5 py-0.5 w-full mx-auto">
-                {[
-                  getPlayer(nextNormalQueuedMatch.teamA.player1Id),
-                  getPlayer(nextNormalQueuedMatch.teamA.player2Id),
-                  getPlayer(nextNormalQueuedMatch.teamB.player1Id),
-                  getPlayer(nextNormalQueuedMatch.teamB.player2Id),
-                ].map((p, idx) => {
-                  if (!p) return null;
-                  const isLastDone = isPlayerLastMatchCompleted(p);
-                  const isLastActive = p.specialStatus === 'last_match' && !isLastDone;
-                  const isDuplicate = isPlayerActiveOnOtherCourt(p.id);
-
-                  return (
-                    <React.Fragment key={p.id || idx}>
-                      {idx > 0 && (
-                        <span className="text-slate-600 text-xs font-bold shrink-0 mx-0.5">•</span>
-                      )}
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[11px] font-bold flex items-center gap-1 transition-all shrink-0 ${
-                          isDuplicate
-                            ? 'bg-orange-100/95 dark:bg-orange-950/80 border-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.3)] dark:shadow-[0_0_10px_rgba(249,115,22,0.5)] ring-1 ring-orange-400/75 dark:ring-orange-400/80 animate-pulse'
-                            : isLastDone
-                            ? 'bg-slate-100 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                            : 'bg-slate-100 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                        }`}
-                        title={
-                          isDuplicate
-                            ? `${p.name} (현재 다른 코트에 배정되어 진행 중입니다)`
-                            : p.name
-                        }
-                      >
-                        <span
-                          className={
-                            isLastDone
-                              ? 'text-slate-500 dark:text-slate-400'
-                              : p.gender === 'M'
-                              ? 'text-blue-600 dark:text-blue-400'
-                              : 'text-pink-600 dark:text-pink-400'
-                          }
-                        >
-                          {p.name}
-                        </span>
-                        <PartnerDot player={p} allPlayers={resolvedAllPlayers} size="xs" />
-                        {p.specialStatus === 'resting' && (
-                          <Coffee className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 animate-pulse shrink-0" />
-                        )}
-                        {p.specialStatus === 'lesson' && (
-                          <GraduationCap className="w-2.5 h-2.5 text-indigo-600 dark:text-indigo-400 animate-pulse shrink-0" />
-                        )}
-                        {isLastActive && (
-                          <Flag className="w-2.5 h-2.5 text-rose-600 dark:text-rose-400 animate-pulse shrink-0" />
-                        )}
-                        {isLastDone && (
-                          <DoorOpen className="w-2.5 h-2.5 text-slate-700 dark:text-slate-300 shrink-0" />
-                        )}
-                      </span>
-                    </React.Fragment>
-                  );
+              <AssignQueueMatchPlayersRow
+                allPlayers={resolvedAllPlayers}
+                players={[
+                  nextNormalQueuedMatch.teamA.player1Id,
+                  nextNormalQueuedMatch.teamA.player2Id,
+                  nextNormalQueuedMatch.teamB.player1Id,
+                  nextNormalQueuedMatch.teamB.player2Id,
+                ].map((playerId, idx) => {
+                  const p = getPlayer(playerId);
+                  return {
+                    key: p?.id || playerId || String(idx),
+                    player: p,
+                    isDuplicate: p ? isPlayerActiveOnOtherCourt(p.id) : false,
+                  };
                 })}
-              </div>
+              />
 
               <button
                 type="button"

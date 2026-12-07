@@ -22,6 +22,7 @@ const ALLOWED_SYNC_STORAGE_KEYS = new Set<string>([
   'minton_matchmaker_archived_players_v1',
   'minton_matchmaker_cone_check_enabled_v1',
   'minton_matchmaker_bulk_attendance_check_enabled_v1',
+  'minton_matchmaker_bulk_register_draft_v1',
   'court_view_scroll_mode',
   'minton_matchmaker_sound_enabled_v1',
   'minton_matchmaker_workout_records_v1',
@@ -29,6 +30,7 @@ const ALLOWED_SYNC_STORAGE_KEYS = new Set<string>([
   'minton_matchmaker_today_live_stash_v1',
   'minton_matchmaker_viewing_workout_date_v1',
   'minton_matchmaker_four_am_state_v1',
+  'minton_matchmaker_theme_v1',
 ]);
 
 const VALID_CLIENT_ID_REGEX = /^[a-zA-Z0-9_-]{4,80}$/;

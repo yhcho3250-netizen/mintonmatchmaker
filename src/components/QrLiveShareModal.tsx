@@ -246,8 +246,8 @@ export const QrLiveShareModal: React.FC<QrLiveShareModalProps> = ({
             </div>
           ) : isLoading || !qrDataUrl ? (
             <div className="w-56 h-56 mx-auto rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center gap-2">
-              <div className="w-7 h-7 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
-              <span className="text-xs text-slate-500 dark:text-slate-400 font-semibold">QR 코드 생성 중...</span>
+              <div className="w-7 h-7 border-2 border-emerald-600 dark:border-emerald-400 border-t-transparent rounded-full animate-spin" />
+              <span className="text-xs text-slate-600 dark:text-slate-400 font-semibold">QR 코드 생성 중...</span>
             </div>
           ) : (
             <div className="inline-block p-3.5 rounded-2xl bg-white shadow-xl shadow-slate-900/10 dark:shadow-black/40 border-2 border-emerald-400/50">

@@ -24,59 +24,29 @@ export default defineConfig(() => {
           'assets/aistudio/MMM_main_LOGO_d6a85694.png',
           'assets/aistudio/MMM_loding_727adbc1.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'MintonMatchMaker',
-          short_name: 'MintonMatch',
-          description: 'MintonMatchMaker - 배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 앱',
-          theme_color: '#020617',
-          background_color: '#020617',
-          display: 'standalone',
-          orientation: 'any',
-          start_url: '/',
-          scope: '/',
-          lang: 'ko',
-          prefer_related_applications: false,
-          related_applications: [
-            {
-              platform: 'play',
-              url: 'https://play.google.com/store/apps/details?id=com.mintonmatchmaker.app',
-              id: 'com.mintonmatchmaker.app',
-            },
-          ],
-          icons: [
-            {
-              src: '/pwa-192x192.png?v=mmm-loding-2',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png?v=mmm-loding-2',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png?v=mmm-loding-2',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-            {
-              src: '/assets/aistudio/MMM_loding_727adbc1.png',
-              sizes: '1024x1024',
-              type: 'image/png',
-              purpose: 'any',
-            },
-          ],
-        },
+        manifest: false,
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/manifest.webmanifest'],
           ignoreURLParametersMatching: [/^utm_/, /^fbclid$/, /^v$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//, /^\/__/],
           runtimeCaching: [
+            {
+              urlPattern: /^\/manifest\.webmanifest(?:\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'pwa-manifest-cache',
+                networkTimeoutSeconds: 2,
+                expiration: {
+                  maxEntries: 4,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /^\/api\/.*/i,
               handler: 'NetworkOnly',

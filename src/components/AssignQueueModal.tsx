@@ -1,9 +1,7 @@
 import React, { useMemo } from 'react';
-import { CourtMatch, Player, MatchOptions, TIER_LABELS, isPlayerLastMatchCompleted, extractCourtNumberLabel, formatCourtName } from '../types';
-import { X, Play, Clock, Sparkles, Users, AlertTriangle, Flag, Coffee, GraduationCap, DoorOpen, ArrowRight } from 'lucide-react';
-import { PartnerDot } from './PartnerDot';
-import { DragScrollContainer } from './DragScrollContainer';
-import { soundEffects } from '../utils/audio';
+import { CourtMatch, Player, MatchOptions, extractCourtNumberLabel, formatCourtName } from '../types';
+import { X, Play, Clock, Sparkles, Users } from 'lucide-react';
+import { AssignQueueMatchPlayersRow } from './AssignQueuePlayerPill';
 import { generateSingleCourtMatch, isSpecialMatchTurnReady } from '../utils/matchmaker';
 import { useBackHandler } from '../utils/backHandler';
 
@@ -108,6 +106,11 @@ export const AssignQueueModal: React.FC<AssignQueueModalProps> = ({
     return null;
   }, [isOpen, allPlayers, playersMap, options, currentRound, courtNumber, activeMatches, queuedMatches, candidateMatches.length]);
 
+  const resolvedAllPlayers = useMemo(
+    () => (allPlayers.length > 0 ? allPlayers : Array.from(playersMap.values())),
+    [allPlayers, playersMap]
+  );
+
   if (!isOpen) return null;
 
   // 다른 코트에 이미 배정(진행) 중인지 확인하는 함수
@@ -123,88 +126,13 @@ export const AssignQueueModal: React.FC<AssignQueueModalProps> = ({
     );
   };
 
-  const renderPlayer = (playerId: string) => {
-    const player = playersMap.get(playerId);
-    if (!player) return <span className="text-slate-500 text-xs">미배정</span>;
-    const tierMeta = TIER_LABELS[player.tier] || TIER_LABELS.Beginner;
-    const isDuplicate = isPlayerActiveOnOtherCourt(player.id);
-    const isLastMatchDone = isPlayerLastMatchCompleted(player);
-
-    return (
-      <div
-        key={player.id}
-        className={`inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-0.5 sm:py-1 rounded-md sm:rounded-lg border text-[11px] sm:text-xs transition-all shrink-0 ${
-          isDuplicate
-            ? 'border-orange-500 bg-orange-100/95 dark:bg-orange-950/60 shadow-[0_0_10px_rgba(249,115,22,0.32)] dark:shadow-[0_0_12px_rgba(249,115,22,0.65)] ring-2 ring-orange-400/75 dark:ring-orange-400/80 animate-pulse'
-            : isLastMatchDone
-            ? 'border-slate-400/60 ring-1 ring-slate-400/30 bg-white/90 dark:bg-slate-900/90 text-slate-800 dark:text-slate-200 animate-subtle-gray-glow'
-            : 'border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 text-slate-800 dark:text-slate-200'
-        }`}
-        title={
-          isDuplicate
-            ? `${player.name} (현재 다른 코트에 배정되어 진행 중입니다)`
-            : player.name
-        }
-      >
-        <span
-          className={`font-bold whitespace-nowrap ${
-            isLastMatchDone
-              ? 'text-slate-700 dark:text-slate-300'
-              : player.gender === 'M'
-              ? 'text-blue-600 dark:text-blue-400'
-              : 'text-pink-600 dark:text-pink-400'
-          }`}
-        >
-          {player.name}
-        </span>
-        <PartnerDot
-          player={player}
-          allPlayers={allPlayers.length > 0 ? allPlayers : Array.from(playersMap.values())}
-          size="xs"
-        />
-        {player.specialStatus === 'last_match' && !isLastMatchDone && (
-          <span
-            title="마지막판!"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-400/60 animate-pulse shrink-0"
-          >
-            <Flag className="w-2.5 h-2.5 text-rose-700 dark:text-rose-300" />
-          </span>
-        )}
-        {isLastMatchDone && (
-          <span
-            title="퇴장(마지막판 완료)"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-400/70 shadow-[0_0_8px_rgba(148,163,184,0.4)] shrink-0"
-          >
-            <DoorOpen className="w-2.5 h-2.5 text-slate-800 dark:text-slate-200" />
-          </span>
-        )}
-        {player.specialStatus === 'resting' && (
-          <span
-            title="휴식"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-amber-500/25 text-amber-700 dark:text-amber-300 border border-amber-400/60 animate-pulse shrink-0"
-          >
-            <Coffee className="w-2.5 h-2.5 text-amber-700 dark:text-amber-300" />
-          </span>
-        )}
-        {player.specialStatus === 'lesson' && (
-          <span
-            title="레슨"
-            className="inline-flex items-center justify-center p-0.5 rounded bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 border border-indigo-400/60 animate-pulse shrink-0"
-          >
-            <GraduationCap className="w-2.5 h-2.5 text-indigo-700 dark:text-indigo-300" />
-          </span>
-        )}
-      </div>
-    );
-  };
-
   const handleSelect = (matchId: string) => {
     onSelectMatch(matchId, courtNumber);
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-100/80 dark:bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="bg-white dark:bg-slate-900 border border-slate-300/80 dark:border-slate-700/80 rounded-2xl w-fit max-w-full max-h-[90vh] shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+      <div className="bg-white dark:bg-slate-900 border border-slate-300/80 dark:border-slate-700/80 rounded-2xl w-full max-w-md sm:max-w-[560px] max-h-[90vh] shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
         {/* Header */}
         <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-100/50 dark:bg-slate-950/50 gap-4">
           <div className="flex items-center gap-2 min-w-0">
@@ -288,7 +216,7 @@ export const AssignQueueModal: React.FC<AssignQueueModalProps> = ({
               )}
             </div>
           ) : (
-            <div className="space-y-2 w-fit max-w-full mx-auto">
+            <div className="space-y-2 w-full">
               <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-4 px-1">
                 <span>선택 가능한 대기 경기 (총 {candidateMatches.length}개)</span>
                 <span className="text-[10px] text-orange-700 dark:text-orange-300 font-medium flex items-center gap-1 whitespace-nowrap">
@@ -300,55 +228,44 @@ export const AssignQueueModal: React.FC<AssignQueueModalProps> = ({
               {candidateMatches.map((match, idx) => {
                 const matchOrder = idx + 1;
                 const isSpecial = Boolean(match.isSpecialMatch);
-                const p1 = playersMap.get(match.teamA.player1Id);
-                const p2 = playersMap.get(match.teamA.player2Id);
-                const p3 = playersMap.get(match.teamB.player1Id);
-                const p4 = playersMap.get(match.teamB.player2Id);
-
-                const hasDuplicatePlayer = [p1, p2, p3, p4].some(
-                  (p) => p && isPlayerActiveOnOtherCourt(p.id)
-                );
 
                 return (
                   <div
                     key={match.id}
-                    className={`p-2.5 sm:p-3 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-sm w-full ${
+                    className={`p-2.5 sm:p-3 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-sm w-full ${
                       isSpecial
                         ? 'animate-rainbow-aurora-card'
                         : 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-950/60 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
-                    {/* Left: Match Info & Players */}
-                    <div className="space-y-1.5 min-w-0 w-fit mx-auto sm:mx-0">
-                      {(isSpecial || hasDuplicatePlayer) && (
+                    {/* Left: Match Info & Players (대기 1순위 경기 배너와 동일한 선수 폰트·박스 크기·균등 정렬) */}
+                    <div className="space-y-1.5 min-w-0 flex-1 w-full">
+                      {isSpecial && (
                         <div className="flex items-center justify-center sm:justify-start gap-2 flex-wrap">
-                          {isSpecial && (
-                            <span className="inline-flex items-center gap-1 text-[10px] text-slate-900 dark:text-white font-black bg-slate-100/60 dark:bg-slate-950/60 border border-white/30 px-2 py-0.5 rounded-full">
-                              <Sparkles className="w-3 h-3 text-amber-800 dark:text-amber-200 animate-spin" style={{ animationDuration: '5s' }} />
-                              <span>#{matchOrder} 스페셜 대기 경기 (출전 차례 도착)</span>
-                            </span>
-                          )}
-                          {hasDuplicatePlayer && (
-                            <span className="inline-flex items-center gap-1 text-[10px] text-orange-600 dark:text-orange-400 font-semibold bg-orange-500/10 border border-orange-500/25 px-1.5 py-0.5 rounded">
-                              <AlertTriangle className="w-3 h-3 text-orange-600 dark:text-orange-400" />
-                              타 코트 배정자 포함
-                            </span>
-                          )}
+                          <span className="inline-flex items-center gap-1 text-[10px] text-slate-900 dark:text-white font-black bg-slate-100/60 dark:bg-slate-950/60 border border-white/30 px-2 py-0.5 rounded-full">
+                            <Sparkles className="w-3 h-3 text-amber-800 dark:text-amber-200 animate-spin" style={{ animationDuration: '5s' }} />
+                            <span>#{matchOrder} 스페셜 대기 경기 (출전 차례 도착)</span>
+                          </span>
                         </div>
                       )}
 
-                      {/* Teams: 4명의 선수 좌우 길이에 딱 맞게 한 줄로 나열 및 중앙 정렬 */}
-                      <DragScrollContainer className="flex items-center justify-center gap-1 sm:gap-1.5 py-0.5 w-fit max-w-full mx-auto">
-                        <div className="flex items-center justify-center gap-1 sm:gap-1.5 shrink-0">
-                          {renderPlayer(match.teamA.player1Id)}
-                          <span className="text-slate-600 text-xs font-bold shrink-0 mx-0.5">•</span>
-                          {renderPlayer(match.teamA.player2Id)}
-                          <span className="text-slate-600 text-xs font-bold shrink-0 mx-0.5">•</span>
-                          {renderPlayer(match.teamB.player1Id)}
-                          <span className="text-slate-600 text-xs font-bold shrink-0 mx-0.5">•</span>
-                          {renderPlayer(match.teamB.player2Id)}
-                        </div>
-                      </DragScrollContainer>
+                      <AssignQueueMatchPlayersRow
+                        isSpecial={isSpecial}
+                        allPlayers={resolvedAllPlayers}
+                        players={[
+                          match.teamA.player1Id,
+                          match.teamA.player2Id,
+                          match.teamB.player1Id,
+                          match.teamB.player2Id,
+                        ].map((playerId, pIdx) => {
+                          const p = playersMap.get(playerId);
+                          return {
+                            key: p?.id || playerId || String(pIdx),
+                            player: p,
+                            isDuplicate: p ? isPlayerActiveOnOtherCourt(p.id) : false,
+                          };
+                        })}
+                      />
                     </div>
 
                     {/* Right: Assign Button */}

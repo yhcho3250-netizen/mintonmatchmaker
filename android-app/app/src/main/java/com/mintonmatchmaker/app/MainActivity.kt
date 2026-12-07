@@ -28,10 +28,10 @@ import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -54,14 +54,16 @@ class MainActivity : AppCompatActivity() {
         private const val NIGHT_SPLASH_HEX = "#ffffff"
 
         private const val SPLASH_FAILSAFE_MS = 4500L
-        private const val SPLASH_FADE_MS = 260L
+        private const val SPLASH_PAGE_FINISH_FALLBACK_MS = 1600L
+        private const val SPLASH_FADE_MS = 220L
     }
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var splashOverlay: FrameLayout
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var nativeExitDialog: AlertDialog? = null
+    private var lastBackPressedAt: Long = 0L
+    private var exitToast: Toast? = null
     private var isSplashDismissed: Boolean = false
     private var isPageLoaded: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,6 +88,12 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
+        splashScreen.setKeepOnScreenCondition { false }
+        splashScreen.setOnExitAnimationListener { splashScreenView ->
+            // Instant 0ms handoff to MainActivity's identical full-screen loading overlay (no double splash)
+            splashScreenView.remove()
+        }
         super.onCreate(savedInstanceState)
 
         // True edge-to-edge across Android 7..15+ (content flows smoothly behind transparent status & nav bars)
@@ -104,11 +112,18 @@ class MainActivity : AppCompatActivity() {
         val savedNavHex = prefs.getString(KEY_NAV_BAR_COLOR, defaultBarHex) ?: defaultBarHex
         val savedIsLight = prefs.getBoolean(KEY_IS_LIGHT_BARS, savedMode == "night")
 
+        window.setBackgroundDrawableResource(
+            if (savedIsLight) R.drawable.splash_window_bg_light else R.drawable.splash_window_bg_dark
+        )
+
+        val initialSplashBgColor = Color.parseColor(if (savedIsLight) NIGHT_SPLASH_HEX else DARK_PAGE_HEX)
+
         rootLayout = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            setBackgroundColor(initialSplashBgColor)
         }
 
         webView = WebView(this).apply {
@@ -116,6 +131,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+            setBackgroundColor(initialSplashBgColor)
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             settings.javaScriptEnabled = true
@@ -131,10 +147,20 @@ class MainActivity : AppCompatActivity() {
 
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            syncThemeCookie(isNightMode = savedIsLight)
 
             addJavascriptInterface(AndroidAppBridge(), "AndroidBridge")
 
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(
+                    view: WebView,
+                    url: String?,
+                    favicon: android.graphics.Bitmap?
+                ) {
+                    super.onPageStarted(view, url, favicon)
+                    isPageLoaded = false
+                }
+
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
                     isPageLoaded = true
@@ -143,7 +169,7 @@ class MainActivity : AppCompatActivity() {
                         "window.__syncAndroidSystemBars && window.__syncAndroidSystemBars();",
                         null
                     )
-                    mainHandler.postDelayed({ dismissSplashOverlay() }, 350L)
+                    mainHandler.postDelayed({ dismissSplashOverlay() }, SPLASH_PAGE_FINISH_FALLBACK_MS)
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -180,6 +206,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(window: WebView?) {
+                    performAppExit()
+                }
+
                 override fun onShowFileChooser(
                     webView: WebView,
                     filePathCallback: ValueCallback<Array<Uri>>,
@@ -262,18 +292,16 @@ class MainActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    val activeNativeDialog = nativeExitDialog
-                    if (activeNativeDialog != null && activeNativeDialog.isShowing) {
-                        activeNativeDialog.dismiss()
-                        return
-                    }
-
-                    if (isPageLoaded) {
+                    if (isFinishing || isDestroyed) return
+                    if (isPageLoaded && ::webView.isInitialized) {
                         webView.evaluateJavascript(
                             "(function(){try{if(typeof window.__mintonHandleBackPress==='function'){return window.__mintonHandleBackPress()?'handled':'unhandled';}}catch(e){}return 'no_handler';})();"
                         ) { rawResult ->
+                            if (isFinishing || isDestroyed) return@evaluateJavascript
                             val normalized = rawResult?.trim()?.trim('"')
-                            if (normalized != "handled") {
+                            if (normalized == "handled") {
+                                lastBackPressedAt = 0L
+                            } else {
                                 handleNativeBackFallback()
                             }
                         }
@@ -311,36 +339,46 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleNativeBackFallback() {
+        if (isFinishing || isDestroyed) return
         if (::webView.isInitialized && webView.canGoBack()) {
+            lastBackPressedAt = 0L
             webView.goBack()
             return
         }
-        showNativeExitConfirmDialog()
+        val now = System.currentTimeMillis()
+        if (lastBackPressedAt > 0L && now - lastBackPressedAt <= 2200L) {
+            lastBackPressedAt = 0L
+            performAppExit()
+        } else {
+            lastBackPressedAt = now
+            exitToast?.cancel()
+            exitToast = Toast.makeText(
+                this@MainActivity,
+                "종료하시려면 다시 누르세요",
+                Toast.LENGTH_SHORT
+            )
+            exitToast?.show()
+        }
     }
 
-    private fun showNativeExitConfirmDialog() {
+    private fun performAppExit() {
         if (isFinishing || isDestroyed) return
-        if (nativeExitDialog?.isShowing == true) return
-        nativeExitDialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.app_name))
-            .setMessage("앱을 종료하시겠습니까?")
-            .setNegativeButton("취소") { dialog, _ ->
-                dialog.dismiss()
-            }
-            .setPositiveButton("확인") { dialog, _ ->
-                dialog.dismiss()
-                finish()
-            }
-            .setCancelable(true)
-            .setOnDismissListener {
-                nativeExitDialog = null
-            }
-            .show()
+        exitToast?.cancel()
+        exitToast = null
+        mainHandler.removeCallbacksAndMessages(null)
+        if (::webView.isInitialized) {
+            webView.stopLoading()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            finishAndRemoveTask()
+        } else {
+            finishAffinity()
+        }
     }
 
     override fun onDestroy() {
-        nativeExitDialog?.dismiss()
-        nativeExitDialog = null
+        exitToast?.cancel()
+        exitToast = null
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -361,10 +399,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncThemeCookie(isNightMode: Boolean) {
+        try {
+            val mode = if (isNightMode) "night" else "dark"
+            val cm = CookieManager.getInstance()
+            val secureAttr = if (BuildConfig.APP_BASE_URL.startsWith("https://")) "; Secure" else ""
+            cm.setCookie(
+                BuildConfig.APP_BASE_URL,
+                "minton_theme=$mode; Path=/; Max-Age=31536000; SameSite=Lax$secureAttr"
+            )
+            cm.flush()
+        } catch (_: Exception) {
+            // Ignore WebView CookieManager errors
+        }
+    }
+
     private fun dismissSplashOverlay() {
         if (isSplashDismissed) return
         isSplashDismissed = true
         mainHandler.removeCallbacks(splashFailsafeRunnable)
+        val activePageBgColor = Color.parseColor(if (currentIsLightBars) NIGHT_PAGE_HEX else DARK_PAGE_HEX)
+        if (::rootLayout.isInitialized) {
+            rootLayout.setBackgroundColor(activePageBgColor)
+        }
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(activePageBgColor)
+        }
         if (!::splashOverlay.isInitialized || splashOverlay.visibility != View.VISIBLE) return
         splashOverlay.animate()
             .alpha(0f)
@@ -394,8 +454,9 @@ class MainActivity : AppCompatActivity() {
         currentNavBarColor = navColor
         currentIsLightBars = isNightMode
 
-        rootLayout.setBackgroundColor(pageBgColor)
-        webView.setBackgroundColor(pageBgColor)
+        val activeSurfaceBg = if (isSplashDismissed) pageBgColor else splashBgColor
+        rootLayout.setBackgroundColor(activeSurfaceBg)
+        webView.setBackgroundColor(activeSurfaceBg)
         if (::splashOverlay.isInitialized && !isSplashDismissed) {
             splashOverlay.setBackgroundColor(splashBgColor)
         }
@@ -423,6 +484,11 @@ class MainActivity : AppCompatActivity() {
                 .putString(KEY_NAV_BAR_COLOR, navBarHex)
                 .putBoolean(KEY_IS_LIGHT_BARS, isNightMode)
                 .apply()
+            syncThemeCookie(isNightMode = isNightMode)
+            MintonApplication.syncAppNightMode(applicationContext, isAppNightLightMode = isNightMode)
+            window.setBackgroundDrawableResource(
+                if (isNightMode) R.drawable.splash_window_bg_light else R.drawable.splash_window_bg_dark
+            )
         }
     }
 
@@ -532,6 +598,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getSavedThemeMode(): String {
+            val prefs = getSharedPreferences(THEME_PREFS, Context.MODE_PRIVATE)
+            val saved = prefs.getString(KEY_THEME_MODE, "dark")
+            return if (saved == "night") "night" else "dark"
+        }
+
+        @JavascriptInterface
         fun setThemeMode(mode: String) {
             runOnUiThread {
                 val isLight = mode == "night"
@@ -573,17 +646,17 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun exitApp() {
-            runOnUiThread { finish() }
+            runOnUiThread { performAppExit() }
         }
 
         @JavascriptInterface
         fun closeApp() {
-            runOnUiThread { finish() }
+            runOnUiThread { performAppExit() }
         }
 
         @JavascriptInterface
         fun finishActivity() {
-            runOnUiThread { finish() }
+            runOnUiThread { performAppExit() }
         }
     }
 }

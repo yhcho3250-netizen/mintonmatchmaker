@@ -220,7 +220,7 @@
         },
         "uiFlags": {
           "type": "object",
-          "description": "Native map of UI toggle preferences and device app-install runtime status."
+          "description": "Native map of UI toggle preferences (coneCheckEnabled, bulkAttendanceCheckEnabled, courtViewScrollMode, soundEnabled, themeMode: 'dark' | 'night') and device app-install runtime status."
         },
         "players": {
           "type": "array",
@@ -249,6 +249,10 @@
         "todayLiveStash": {
           "type": "object",
           "description": "Native map of stashed live session when viewing historical date."
+        },
+        "bulkRegisterDraft": {
+          "type": "object",
+          "description": "Optional daily bulk registration draft snapshot (auto-expires after AM 04:00 workout day boundary)."
         },
         "createdAt": {
           "type": "string",

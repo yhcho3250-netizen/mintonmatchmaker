@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -29,17 +30,40 @@ function resolveRuntimeEnvConfig(): RuntimeEnvConfig {
   const kService = (process.env.K_SERVICE || '').trim();
   const appUrl = (process.env.APP_URL || '').trim();
   const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
-  const isExplicitPreview = /^ais-dev/i.test(kService) || /ais-dev-/i.test(appUrl);
-  const isExplicitProduction = /^ais-pre/i.test(kService) || /ais-pre-/i.test(appUrl);
-  const isPreview = isExplicitPreview
-    ? true
-    : isExplicitProduction
-    ? false
-    : nodeEnv !== 'production';
+
+  let isPreview: boolean;
+  if (/^ais-dev/i.test(kService)) {
+    isPreview = true;
+  } else if (kService) {
+    // Any deployed Cloud Run service other than ais-dev-* (e.g., ais-pre-* or custom Cloud Run service)
+    isPreview = false;
+  } else if (/ais-dev-/i.test(appUrl)) {
+    isPreview = true;
+  } else if (/ais-pre-/i.test(appUrl)) {
+    isPreview = false;
+  } else {
+    isPreview = nodeEnv !== 'production';
+  }
+
   const envType: DbEnvScope = isPreview ? 'preview' : 'production';
   const rawScope = kService || (isPreview ? 'preview_local' : 'production_local');
   const serviceScope = rawScope.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || envType;
   return { envType, serviceScope };
+}
+
+function resolveListenPort(): number {
+  const portFlagIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
+  if (portFlagIdx >= 0 && process.argv[portFlagIdx + 1]) {
+    const cliPort = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) {
+      return cliPort;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    return envPort;
+  }
+  return 3000;
 }
 
 const RUNTIME_ENV = resolveRuntimeEnvConfig();
@@ -117,9 +141,97 @@ function sendAttachmentDownload(
   res.status(200).send(buffer);
 }
 
+type ServerThemeMode = 'dark' | 'night';
+
+function resolveRequestThemeMode(req: express.Request): ServerThemeMode {
+  const queryTheme = typeof req.query?.theme === 'string' ? req.query.theme.trim().toLowerCase() : '';
+  if (queryTheme === 'night' || queryTheme === 'dark') {
+    return queryTheme;
+  }
+  const rawCookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+  if (rawCookie) {
+    const match = rawCookie.match(/(?:^|;\s*)minton_theme=(night|dark)(?:;|$)/i);
+    if (match) {
+      return match[1].toLowerCase() === 'night' ? 'night' : 'dark';
+    }
+  }
+  return 'dark';
+}
+
+function buildDynamicPwaManifest(mode: ServerThemeMode) {
+  const isNight = mode === 'night';
+  return {
+    id: '/',
+    name: 'MintonMatchMaker',
+    short_name: 'MintonMatch',
+    description:
+      'MintonMatchMaker - 배드민턴 모임 전용 자동 복식 대진표 생성 및 실시간 경기 진행 관리 앱',
+    theme_color: isNight ? '#f8fafc' : '#020617',
+    background_color: isNight ? '#ffffff' : '#020617',
+    display: 'standalone',
+    orientation: 'any',
+    start_url: '/',
+    scope: '/',
+    lang: 'ko',
+    prefer_related_applications: false,
+    related_applications: [
+      {
+        platform: 'play',
+        url: 'https://play.google.com/store/apps/details?id=com.mintonmatchmaker.app',
+        id: 'com.mintonmatchmaker.app',
+      },
+    ],
+    icons: [
+      {
+        src: '/pwa-192x192.png?v=mmm-loding-3',
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: '/pwa-512x512.png?v=mmm-loding-3',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: '/pwa-maskable-512x512.png?v=mmm-loding-3',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'maskable',
+      },
+      {
+        src: '/assets/aistudio/MMM_loding_727adbc1.png?v=mmm-loding-3',
+        sizes: '1024x1024',
+        type: 'image/png',
+        purpose: 'any',
+      },
+    ],
+  };
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const PORT = resolveListenPort();
+
+  app.set('trust proxy', true);
+
+  // Instantaneous health check endpoints for Cloud Run startup/liveness probes
+  app.get(['/healthz', '/health', '/_ah/health'], (_req, res) => {
+    res.status(200).json({ ok: true, env: ENV_SCOPE });
+  });
+
+  // Dynamic theme-aware PWA manifest (adapts splash background_color & theme_color to Night/Dark mode)
+  app.get('/manifest.webmanifest', (req, res) => {
+    const mode = resolveRequestThemeMode(req);
+    const manifest = buildDynamicPwaManifest(mode);
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Vary', 'Cookie');
+    res.status(200).send(JSON.stringify(manifest));
+  });
 
   app.use(express.json({ limit: '25mb' }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
@@ -206,15 +318,19 @@ async function startServer() {
   app.get('/api/backup-browser-save/:token', async (req, res) => {
     try {
       cleanupExpiredBackups();
+      const pageTheme = resolveRequestThemeMode(req);
+      const isNightPage = pageTheme === 'night';
       const token = req.params.token;
       const entry =
         preparedBackups.get(token) || (await findBackupSlotByIdInEnv(ENV_SCOPE, token).catch(() => null));
       if (!entry) {
+        const expiredBg = isNightPage ? '#ffffff' : '#020617';
+        const expiredFg = isNightPage ? '#0f172a' : '#f8fafc';
         res
           .status(404)
           .setHeader('Content-Type', 'text/html; charset=utf-8')
           .send(
-            '<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>백업 만료</title></head><body style="background:#0f172a;color:#fff;font-family:sans-serif;padding:24px;text-align:center;"><h3>백업 링크가 만료되었습니다. 앱에서 다시 시도해주세요.</h3></body></html>'
+            `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="${expiredBg}"><title>백업 만료</title></head><body style="background:${expiredBg};color:${expiredFg};font-family:sans-serif;padding:24px;text-align:center;"><h3>백업 링크가 만료되었습니다. 앱에서 다시 시도해주세요.</h3></body></html>`
           );
         return;
       }
@@ -222,22 +338,41 @@ async function startServer() {
       const safeFileName = sanitizeFileName(entry.fileName);
       const base64Json = Buffer.from(entry.jsonContent, 'utf-8').toString('base64');
 
+      const bodyBg = isNightPage ? '#f1f5f9' : '#020617';
+      const bodyFg = isNightPage ? '#0f172a' : '#f8fafc';
+      const cardBg = isNightPage ? '#ffffff' : '#0f172a';
+      const cardBorder = isNightPage ? '#e2e8f0' : '#334155';
+      const cardShadow = isNightPage
+        ? '0 20px 25px -5px rgba(15,23,42,0.08)'
+        : '0 20px 25px -5px rgba(0,0,0,0.5)';
+      const titleFg = isNightPage ? '#0f172a' : '#ffffff';
+      const descFg = isNightPage ? '#475569' : '#94a3b8';
+      const fnameBg = isNightPage ? '#f8fafc' : '#020617';
+      const fnameBorder = isNightPage ? '#cbd5e1' : '#475569';
+      const fnameFg = isNightPage ? '#1e293b' : '#e2e8f0';
+      const secBg = isNightPage ? '#f1f5f9' : '#1e293b';
+      const secFg = isNightPage ? '#334155' : '#cbd5e1';
+      const secBorder = isNightPage ? '#cbd5e1' : '#334155';
+      const statusFg = isNightPage ? '#059669' : '#34d399';
+      const metaThemeColor = isNightPage ? '#f8fafc' : '#020617';
+
       const html = `<!doctype html>
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="${metaThemeColor}" />
   <title>MintonMatchMaker - 기기 파일 저장</title>
   <style>
-    body { margin: 0; padding: 24px 16px; background: #020617; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 90vh; }
-    .card { width: 100%; max-width: 400px; background: #0f172a; border: 1px solid #334155; border-radius: 16px; padding: 22px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); text-align: center; }
-    h2 { margin: 0 0 6px; font-size: 17px; color: #fff; }
-    p { margin: 0 0 14px; font-size: 12px; color: #94a3b8; line-height: 1.5; }
-    .filename { background: #020617; border: 1px solid #475569; border-radius: 10px; padding: 9px 12px; font-family: monospace; font-size: 12px; color: #e2e8f0; word-break: break-all; margin-bottom: 16px; }
+    body { margin: 0; padding: 24px 16px; background: ${bodyBg}; color: ${bodyFg}; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 90vh; }
+    .card { width: 100%; max-width: 400px; background: ${cardBg}; border: 1px solid ${cardBorder}; border-radius: 16px; padding: 22px; box-shadow: ${cardShadow}; text-align: center; }
+    h2 { margin: 0 0 6px; font-size: 17px; color: ${titleFg}; }
+    p { margin: 0 0 14px; font-size: 12px; color: ${descFg}; line-height: 1.5; }
+    .filename { background: ${fnameBg}; border: 1px solid ${fnameBorder}; border-radius: 10px; padding: 9px 12px; font-family: monospace; font-size: 12px; color: ${fnameFg}; word-break: break-all; margin-bottom: 16px; }
     .btn { display: block; width: 100%; box-sizing: border-box; padding: 12px 16px; border-radius: 12px; border: none; font-size: 13px; font-weight: 700; cursor: pointer; margin-bottom: 8px; text-decoration: none; }
     .btn-primary { background: #a855f7; color: #ffffff; }
-    .btn-secondary { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
-    .status { font-size: 12px; color: #34d399; margin-top: 10px; font-weight: 600; }
+    .btn-secondary { background: ${secBg}; color: ${secFg}; border: 1px solid ${secBorder}; }
+    .status { font-size: 12px; color: ${statusFg}; margin-top: 10px; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -540,77 +675,139 @@ async function startServer() {
     res.status(404).json({ success: false, message: 'Not found' });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    if (process.env.DISABLE_HMR === 'true') {
-      app.get('/@vite/client', async (_req, res, next) => {
-        try {
-          const transformed = await vite.transformRequest('/@vite/client');
-          if (!transformed?.code) {
-            next();
-            return;
+  const distPath = path.join(__dirname, 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const hasBuiltDist = fs.existsSync(distIndexPath);
+  const isNpmStart = (process.env.npm_lifecycle_event || '').trim().toLowerCase() === 'start';
+  const shouldServeStaticProd =
+    process.env.NODE_ENV === 'production' ||
+    (hasBuiltDist && (ENV_SCOPE === 'production' || isNpmStart));
+
+  const mountStaticProductionAssets = () => {
+    app.use(
+      express.static(distPath, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/registerSW.js') ||
+            normalized.endsWith('/manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
-          const patchedCode = transformed.code
-            .replace(
-              'transport.connect(createHMRHandler(handleMessage));',
-              '/* HMR WebSocket disabled via DISABLE_HMR=true */'
-            )
-            .replace(
-              'setupForwardConsoleHandler(transport, forwardConsole);',
-              '/* Console forwarding disabled via DISABLE_HMR=true */'
-            )
-            .replace(
-              'throw new SendBeforeConnectError("send was called before connect");',
-              'return;'
-            )
-            .replace(
-              'throw new SendBeforeConnectError("invoke was called before connect");',
-              'return;'
-            );
-          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.status(200).send(patchedCode);
-        } catch {
-          next();
-        }
-      });
-
-      app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.status(200).send('export default function registerDevSW() {}\n');
-      });
-
-      app.get('/dev-sw.js', (_req, res) => {
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res
-          .status(200)
-          .send(
-            "self.addEventListener('install', () => self.skipWaiting());\n" +
-              "self.addEventListener('activate', (e) => {\n" +
-              '  e.waitUntil(self.registration.unregister());\n' +
-              '});\n'
-          );
-      });
-    }
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*all', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      if (!fs.existsSync(distIndexPath)) {
+        res.status(503).send('Application build not found.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(distIndexPath);
     });
+  };
+
+  if (!shouldServeStaticProd) {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      if (process.env.DISABLE_HMR === 'true') {
+        app.get('/@vite/client', async (_req, res, next) => {
+          try {
+            const transformed = await vite.transformRequest('/@vite/client');
+            if (!transformed?.code) {
+              next();
+              return;
+            }
+            const patchedCode = transformed.code
+              .replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+              )
+              .replace(
+                'setupForwardConsoleHandler(transport, forwardConsole);',
+                '/* Console forwarding disabled via DISABLE_HMR=true */'
+              )
+              .replace(
+                'throw new SendBeforeConnectError("send was called before connect");',
+                'return;'
+              )
+              .replace(
+                'throw new SendBeforeConnectError("invoke was called before connect");',
+                'return;'
+              );
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.status(200).send(patchedCode);
+          } catch {
+            next();
+          }
+        });
+
+        app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).send('export default function registerDevSW() {}\n');
+        });
+
+        app.get('/dev-sw.js', (_req, res) => {
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res
+            .status(200)
+            .send(
+              "self.addEventListener('install', () => self.skipWaiting());\n" +
+                "self.addEventListener('activate', (e) => {\n" +
+                '  e.waitUntil(self.registration.unregister());\n' +
+                '});\n'
+            );
+        });
+      }
+      app.use(vite.middlewares);
+    } catch (viteErr) {
+      if (hasBuiltDist) {
+        console.warn('[server] Vite middleware unavailable, falling back to static dist:', viteErr);
+        mountStaticProductionAssets();
+      } else {
+        throw viteErr;
+      }
+    }
+  } else {
+    mountStaticProductionAssets();
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`MintonMatchMaker server running on http://0.0.0.0:${PORT}`);
-    void syncAppBrandConfigInEnv(ENV_SCOPE);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `MintonMatchMaker server running on http://0.0.0.0:${PORT} (env=${ENV_SCOPE}, mode=${shouldServeStaticProd ? 'static-prod' : 'vite-dev'})`
+    );
+    void syncAppBrandConfigInEnv(ENV_SCOPE).catch((err) => {
+      console.warn('[server] Non-fatal brand sync error on startup:', err);
+    });
   });
+
+  const handleShutdown = (signal: string) => {
+    console.log(`[server] Received ${signal}, shutting down gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(0);
+    }, 5000).unref();
+  };
+
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('[server] Fatal startup error:', err);
+  process.exit(1);
+});

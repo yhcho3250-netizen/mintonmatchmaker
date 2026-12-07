@@ -4240,6 +4240,8 @@ export interface LiveBoardPlayer {
   specialStatus?: 'resting' | 'lesson' | 'last_match' | 'exited';
   lastMatchInitialGamesPlayed?: number;
   coneNumber?: number | string;
+  partnerId?: string;
+  partnerColorId?: string;
   attendancePending?: boolean;
   registeredAt?: number;
   createdAt: number;
